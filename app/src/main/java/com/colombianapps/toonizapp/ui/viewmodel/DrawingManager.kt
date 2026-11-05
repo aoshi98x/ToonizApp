@@ -100,57 +100,92 @@ class DrawingManager {
         lastY = y
     }
 
-    fun addPathPoint(layerId: Long, frameIndex: Int, x: Float, y: Float, pressure: Float, color: Int, baseWidth: Float, toolType: ToolType, hardness: Float) {
+    fun addPathPoint(
+        layerId: Long,
+        frameIndex: Int,
+        x: Float,
+        y: Float,
+        pressure: Float,
+        color: Int,
+        baseWidth: Float,
+        toolType: ToolType,
+        hardness: Float,
+        brush: com.colombianapps.toonizapp.data.model.CustomBrush? = null
+    ) {
         val bmp = getBitmap(layerId, frameIndex)
         val canvas = Canvas(bmp)
 
-        val effectiveWidth = (baseWidth * pressure.coerceIn(0.2f, 1f)).coerceAtLeast(1f)
+        val activeBrush = brush ?: when (toolType) {
+            ToolType.HARD_ERASER -> com.colombianapps.toonizapp.data.model.BuiltInBrushes.HARD_ERASER
+            ToolType.SOFT_ERASER -> com.colombianapps.toonizapp.data.model.BuiltInBrushes.SOFT_ERASER
+            else -> com.colombianapps.toonizapp.data.model.BuiltInBrushes.HB_PENCIL
+        }
 
-        when (toolType) {
-            ToolType.PENCIL -> {
-                pencilPaint.color = color
+        val effectiveWidth = (baseWidth * ((1f - activeBrush.pressureSizeInfluence) + pressure.coerceIn(0.1f, 1f) * activeBrush.pressureSizeInfluence)).coerceAtLeast(1f)
+        val alphaFactor = (1f - activeBrush.pressureOpacityInfluence) + pressure.coerceIn(0.1f, 1f) * activeBrush.pressureOpacityInfluence
+        val baseAlpha = (255f * hardness.coerceIn(0.05f, 1f) * alphaFactor).toInt().coerceIn(10, 255)
 
-                val spacing = (effectiveWidth * 0.25f).coerceAtLeast(1f)
-                val baseAlpha = (255f * hardness.coerceIn(0.1f, 1f) * pressure.coerceIn(0.2f, 1f)).toInt().coerceIn(20, 220)
-
-                val dx = x - lastX
-                val dy = y - lastY
-                val dist = hypot(dx, dy)
-                val steps = (dist / spacing).toInt().coerceIn(1, 100)
-                val twoPi = 6.283185307179586f
-
-                for (i in 0..steps) {
-                    val t = if (steps > 0) i / steps.toFloat() else 0f
-                    val cx = lastX + dx * t
-                    val cy = lastY + dy * t
-
-                    // Undertaker's Pencil / Sketch brush micro-particle scatter texture
-                    val particleCount = (effectiveWidth * 0.4f).toInt().coerceIn(2, 10)
-                    for (p in 0 until particleCount) {
-                        val angle = random.nextFloat() * twoPi + p
-                        val r = random.nextFloat() * (effectiveWidth * 0.45f)
-                        val jx = cx + r * cos(angle)
-                        val jy = cy + r * sin(angle)
-
-                        pencilPaint.alpha = (baseAlpha * (0.4f + random.nextFloat() * 0.6f)).toInt().coerceIn(10, 200)
-                        val dotRadius = (effectiveWidth * 0.12f * (0.5f + random.nextFloat() * 0.5f)).coerceAtLeast(0.8f)
-                        canvas.drawCircle(jx, jy, dotRadius, pencilPaint)
-                    }
-                }
-            }
-            ToolType.HARD_ERASER -> {
-                hardEraserPaint.strokeWidth = effectiveWidth
-                canvas.drawLine(lastX, lastY, x, y, hardEraserPaint)
-            }
-            ToolType.SOFT_ERASER -> {
+        if (activeBrush.isEraser) {
+            if (activeBrush.blurRadius > 0f) {
                 softEraserPaint.strokeWidth = effectiveWidth
-                val blurRadius = (effectiveWidth * (1.0f - hardness) * 1.5f).coerceAtLeast(2f)
+                val blurRadius = (effectiveWidth * (1.0f - hardness) * 1.2f + activeBrush.blurRadius).coerceAtLeast(2f)
                 if (blurRadius != cachedBlurRadius) {
                     cachedBlurRadius = blurRadius
                     cachedBlurMaskFilter = BlurMaskFilter(blurRadius, BlurMaskFilter.Blur.NORMAL)
                 }
                 softEraserPaint.maskFilter = cachedBlurMaskFilter
                 canvas.drawLine(lastX, lastY, x, y, softEraserPaint)
+            } else {
+                hardEraserPaint.strokeWidth = effectiveWidth
+                canvas.drawLine(lastX, lastY, x, y, hardEraserPaint)
+            }
+        } else {
+            pencilPaint.color = color
+
+            if (activeBrush.blurRadius > 0f) {
+                val blurRadius = activeBrush.blurRadius.coerceAtLeast(1f)
+                if (blurRadius != cachedBlurRadius) {
+                    cachedBlurRadius = blurRadius
+                    cachedBlurMaskFilter = BlurMaskFilter(blurRadius, BlurMaskFilter.Blur.NORMAL)
+                }
+                pencilPaint.maskFilter = cachedBlurMaskFilter
+            } else {
+                pencilPaint.maskFilter = null
+            }
+
+            val spacing = (effectiveWidth * activeBrush.spacingRatio.coerceIn(0.05f, 1.0f)).coerceAtLeast(1f)
+            val dx = x - lastX
+            val dy = y - lastY
+            val dist = hypot(dx, dy)
+            val steps = (dist / spacing).toInt().coerceIn(1, 200)
+            val twoPi = 6.283185307179586f
+
+            for (i in 0..steps) {
+                val t = if (steps > 0) i / steps.toFloat() else 0f
+                val cx = lastX + dx * t
+                val cy = lastY + dy * t
+
+                if (activeBrush.scatterJitter > 0f && activeBrush.particleCount > 1) {
+                    val count = activeBrush.particleCount.coerceIn(1, 30)
+                    val scatterRadius = effectiveWidth * 0.5f * activeBrush.scatterJitter
+                    for (p in 0 until count) {
+                        val angle = random.nextFloat() * twoPi
+                        val r = random.nextFloat() * scatterRadius
+                        val jx = cx + r * cos(angle)
+                        val jy = cy + r * sin(angle)
+
+                        val opJitter = if (activeBrush.opacityJitter > 0f) {
+                            (1.0f - activeBrush.opacityJitter) + (random.nextFloat() * activeBrush.opacityJitter)
+                        } else 1.0f
+
+                        pencilPaint.alpha = (baseAlpha * opJitter).toInt().coerceIn(5, 255)
+                        val dotRadius = (effectiveWidth * activeBrush.particleRadiusRatio * (0.6f + random.nextFloat() * 0.4f)).coerceAtLeast(0.8f)
+                        canvas.drawCircle(jx, jy, dotRadius, pencilPaint)
+                    }
+                } else {
+                    pencilPaint.alpha = baseAlpha
+                    canvas.drawCircle(cx, cy, effectiveWidth / 2f, pencilPaint)
+                }
             }
         }
 

@@ -1,5 +1,6 @@
 package com.colombianapps.toonizapp.ui.screen
 
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -10,7 +11,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material3.*
-import androidx.compose.runtime.Composable
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -20,11 +21,16 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.colombianapps.toonizapp.data.model.CustomBrush
 import com.colombianapps.toonizapp.ui.components.AnimationCanvas
+import com.colombianapps.toonizapp.ui.components.BrushLibraryDialog
+import com.colombianapps.toonizapp.ui.components.BrushStudioDialog
 import com.colombianapps.toonizapp.ui.components.RightSidebar
 import com.colombianapps.toonizapp.ui.components.TimelineView
 import com.colombianapps.toonizapp.ui.components.TopToolbar
 import com.colombianapps.toonizapp.ui.viewmodel.StudioViewModel
+import com.colombianapps.toonizapp.util.SafBrushManager
+import kotlinx.coroutines.launch
 
 private val ActiveCyan = Color(0xFF00CCCB)
 private val BorderCyan = Color(0xFF163B43)
@@ -38,12 +44,50 @@ fun AnimationStudioScreen(
     onExportClick: () -> Unit
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    var exportBrushTarget by remember { mutableStateOf<CustomBrush?>(null) }
+
     val imagePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent()
     ) { uri ->
         if (uri != null) {
             viewModel.importImageToNewLayer(context, uri)
         }
+    }
+
+    val importBrushLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                val res = SafBrushManager.importBrushFromUri(context, uri, viewModel.brushRepository)
+                res.onSuccess { brush ->
+                    viewModel.refreshBrushes()
+                    viewModel.selectBrush(brush)
+                    Toast.makeText(context, "Pincel '${brush.name}' importado con éxito", Toast.LENGTH_SHORT).show()
+                }.onFailure { e ->
+                    Toast.makeText(context, e.message ?: "Error al importar pincel", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    val exportBrushLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        val brush = exportBrushTarget
+        if (uri != null && brush != null) {
+            scope.launch {
+                val res = SafBrushManager.exportBrushToUri(context, uri, brush, viewModel.brushRepository)
+                res.onSuccess {
+                    Toast.makeText(context, "Pincel '${brush.name}' guardado como .toonizbrush", Toast.LENGTH_SHORT).show()
+                }.onFailure { e ->
+                    Toast.makeText(context, e.message ?: "Error al exportar pincel", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+        exportBrushTarget = null
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
@@ -132,7 +176,10 @@ fun AnimationStudioScreen(
                     .align(Alignment.CenterEnd)
                     .padding(end = 16.dp)
             ) {
-                RightSidebar(viewModel = viewModel)
+                RightSidebar(
+                    viewModel = viewModel,
+                    onOpenBrushLibrary = { viewModel.openBrushLibrary() }
+                )
             }
 
             // Bottom Timeline
@@ -143,6 +190,35 @@ fun AnimationStudioScreen(
             ) {
                 TimelineView(viewModel = viewModel)
             }
+        }
+
+        // Brush Library Dialog
+        if (viewModel.isBrushLibraryOpen) {
+            BrushLibraryDialog(
+                onDismiss = { viewModel.closeBrushLibrary() },
+                availableBrushes = viewModel.availableBrushes,
+                activeBrush = viewModel.activeBrush,
+                onSelectBrush = { viewModel.selectBrush(it) },
+                onOpenStudio = { viewModel.openBrushStudio(it) },
+                onImportBrush = {
+                    importBrushLauncher.launch(arrayOf("application/json", "application/octet-stream", "*/*"))
+                }
+            )
+        }
+
+        // Brush Creator & Studio Dialog
+        if (viewModel.isBrushStudioOpen && viewModel.editingBrush != null) {
+            BrushStudioDialog(
+                initialBrush = viewModel.editingBrush!!,
+                onDismiss = { viewModel.closeBrushStudio() },
+                onSave = { viewModel.saveCustomBrush(it) },
+                onExport = { brush ->
+                    exportBrushTarget = brush
+                    val cleanName = brush.name.replace("[^a-zA-Z0-9_-]".toRegex(), "_")
+                    exportBrushLauncher.launch("$cleanName.toonizbrush")
+                },
+                onDelete = { brushId -> viewModel.deleteCustomBrush(brushId) }
+            )
         }
 
         // Saving / Loading Progress Overlay

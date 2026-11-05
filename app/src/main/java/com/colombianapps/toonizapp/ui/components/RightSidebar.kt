@@ -2,7 +2,6 @@ package com.colombianapps.toonizapp.ui.components
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -14,22 +13,24 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.colombianapps.toonizapp.ui.viewmodel.CanvasTool
 import com.colombianapps.toonizapp.ui.viewmodel.SelectionType
 import com.colombianapps.toonizapp.ui.viewmodel.StudioViewModel
 import com.colombianapps.toonizapp.R
+
 private val BgDark = Color(0xFF071215)
 private val PanelBg = Color(0xFF0D1E22)
 private val CardBg = Color(0xFF0A181C)
 private val BorderCyan = Color(0xFF163B43)
 private val ActiveCyan = Color(0xFF00CCCB)
-private val TextMuted = Color(0xFF8FA8B0)
 
 @Composable
-fun RightSidebar(viewModel: StudioViewModel) {
+fun RightSidebar(
+    viewModel: StudioViewModel,
+    onOpenBrushLibrary: () -> Unit
+) {
     var showSelectionMenu by remember { mutableStateOf(false) }
     var showEraserMenu by remember { mutableStateOf(false) }
 
@@ -93,7 +94,7 @@ fun RightSidebar(viewModel: StudioViewModel) {
                 }
             }
 
-            // 2. Pencil Icon Button
+            // 2. Primary Active Brush Button (Pincel Principal)
             IconButton(
                 onClick = {
                     viewModel.selectCanvasTool(CanvasTool.PENCIL)
@@ -107,30 +108,36 @@ fun RightSidebar(viewModel: StudioViewModel) {
                     .border(1.dp, if (viewModel.activeTool == CanvasTool.PENCIL) ActiveCyan else BorderCyan, RoundedCornerShape(3.dp))
             ) {
                 Icon(
-                    Icons.Default.Edit,
-                    contentDescription = "Lápiz",
+                    Icons.Default.Brush,
+                    contentDescription = "Pincel Dibujo (${viewModel.activeBrush.name})",
                     tint = if (viewModel.activeTool == CanvasTool.PENCIL) BgDark else Color.White,
                     modifier = Modifier.size(20.dp)
                 )
             }
 
-            // 3. Eraser Icon Button
+            // 3. Eraser Tool Icon Button (Duro / Suave)
+            val isEraserActive = (viewModel.activeTool == CanvasTool.HARD_ERASER || viewModel.activeTool == CanvasTool.SOFT_ERASER)
+
             Box {
                 IconButton(
                     onClick = {
-                        showEraserMenu = true
+                        if (isEraserActive) {
+                            showEraserMenu = !showEraserMenu
+                        } else {
+                            viewModel.selectCanvasTool(CanvasTool.HARD_ERASER)
+                        }
                         showSelectionMenu = false
                     },
                     modifier = Modifier
                         .size(40.dp)
                         .clip(RoundedCornerShape(3.dp))
-                        .background(if (viewModel.activeTool == CanvasTool.HARD_ERASER || viewModel.activeTool == CanvasTool.SOFT_ERASER) ActiveCyan else CardBg)
-                        .border(1.dp, if (viewModel.activeTool == CanvasTool.HARD_ERASER || viewModel.activeTool == CanvasTool.SOFT_ERASER) ActiveCyan else BorderCyan, RoundedCornerShape(3.dp))
+                        .background(if (isEraserActive) ActiveCyan else CardBg)
+                        .border(1.dp, if (isEraserActive) ActiveCyan else BorderCyan, RoundedCornerShape(3.dp))
                 ) {
                     Icon(
-                        painter = painterResource(id= R.drawable.ink_eraser),
+                        painter = painterResource(id = R.drawable.ink_eraser),
                         contentDescription = "Borrador",
-                        tint = if (viewModel.activeTool == CanvasTool.HARD_ERASER || viewModel.activeTool == CanvasTool.SOFT_ERASER) BgDark else Color.White,
+                        tint = if (isEraserActive) BgDark else Color.White,
                         modifier = Modifier.size(20.dp)
                     )
                 }
@@ -155,6 +162,27 @@ fun RightSidebar(viewModel: StudioViewModel) {
                         }
                     )
                 }
+            }
+
+            // 4. Brush Library / Selector Dialog Opener Button
+            IconButton(
+                onClick = {
+                    showSelectionMenu = false
+                    showEraserMenu = false
+                    onOpenBrushLibrary()
+                },
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(RoundedCornerShape(3.dp))
+                    .background(CardBg)
+                    .border(1.dp, BorderCyan, RoundedCornerShape(3.dp))
+            ) {
+                Icon(
+                    Icons.Default.Palette,
+                    contentDescription = "Librería y Selector de Pinceles",
+                    tint = Color.White,
+                    modifier = Modifier.size(20.dp)
+                )
             }
         }
     }

@@ -16,6 +16,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import com.colombianapps.toonizapp.data.model.AnimationProject
+import com.colombianapps.toonizapp.data.model.BuiltInBrushes
+import com.colombianapps.toonizapp.data.model.CustomBrush
+import com.colombianapps.toonizapp.data.repository.BrushRepository
 import com.colombianapps.toonizapp.data.repository.ProjectRepository
 import org.json.JSONArray
 import org.json.JSONObject
@@ -60,8 +63,20 @@ data class FrameCellSummary(
 
 class StudioViewModel(application: Application) : AndroidViewModel(application) {
     val projectRepository = ProjectRepository(application)
+    val brushRepository = BrushRepository(application)
     val engine = AnimationEngine()
     val drawingManager = DrawingManager()
+
+    val availableBrushes = mutableStateListOf<CustomBrush>().apply {
+        addAll(brushRepository.getAllBrushes())
+    }
+
+    var activeBrush by mutableStateOf<CustomBrush>(BuiltInBrushes.HB_PENCIL)
+        private set
+
+    var isBrushStudioOpen by mutableStateOf(false)
+    var isBrushLibraryOpen by mutableStateOf(false)
+    var editingBrush by mutableStateOf<CustomBrush?>(null)
 
     val playbackManager = PlaybackManager(
         scope = viewModelScope,
@@ -308,15 +323,92 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         return result
     }
 
+    fun refreshBrushes() {
+        val list = brushRepository.getAllBrushes()
+        availableBrushes.clear()
+        availableBrushes.addAll(list)
+    }
+
+    fun selectBrush(brush: CustomBrush) {
+        activeBrush = brush
+        strokeWidth = brush.defaultWidth
+        strokeHardness = brush.hardness
+        if (brush.isEraser) {
+            val eraserTool = if (brush.blurRadius > 0f) CanvasTool.SOFT_ERASER else CanvasTool.HARD_ERASER
+            selectCanvasTool(eraserTool)
+        } else {
+            selectCanvasTool(CanvasTool.PENCIL)
+        }
+    }
+
+    fun openBrushLibrary() {
+        isBrushLibraryOpen = true
+    }
+
+    fun closeBrushLibrary() {
+        isBrushLibraryOpen = false
+    }
+
+    fun openBrushStudio(brush: CustomBrush? = null) {
+        val target = brush ?: activeBrush
+        if (target.isEraser) return
+        editingBrush = if (target.isBuiltIn) {
+            target.copy(
+                id = java.util.UUID.randomUUID().toString(),
+                name = "${target.name} (Copia)",
+                isBuiltIn = false
+            )
+        } else {
+            target
+        }
+        isBrushStudioOpen = true
+    }
+
+    fun closeBrushStudio() {
+        isBrushStudioOpen = false
+        editingBrush = null
+    }
+
+    fun saveCustomBrush(brush: CustomBrush) {
+        brushRepository.saveBrush(brush)
+        refreshBrushes()
+        selectBrush(brush)
+        closeBrushStudio()
+    }
+
+    fun deleteCustomBrush(brushId: String) {
+        brushRepository.deleteBrush(brushId)
+        refreshBrushes()
+        if (activeBrush.id == brushId) {
+            selectBrush(BuiltInBrushes.HB_PENCIL)
+        }
+        closeBrushStudio()
+    }
+
     fun selectCanvasTool(tool: CanvasTool) {
         if (isSelectionActive && selectionBitmap != null && tool != CanvasTool.SELECTION) {
             applySelectionTransform()
         }
         activeTool = tool
         when (tool) {
-            CanvasTool.PENCIL -> selectTool(ToolType.PENCIL)
-            CanvasTool.HARD_ERASER -> selectTool(ToolType.HARD_ERASER)
-            CanvasTool.SOFT_ERASER -> selectTool(ToolType.SOFT_ERASER)
+            CanvasTool.PENCIL -> {
+                if (activeBrush.isEraser) {
+                    activeBrush = BuiltInBrushes.HB_PENCIL
+                }
+                selectTool(ToolType.PENCIL)
+            }
+            CanvasTool.HARD_ERASER -> {
+                activeBrush = BuiltInBrushes.HARD_ERASER
+                strokeWidth = BuiltInBrushes.HARD_ERASER.defaultWidth
+                strokeHardness = BuiltInBrushes.HARD_ERASER.hardness
+                selectTool(ToolType.HARD_ERASER)
+            }
+            CanvasTool.SOFT_ERASER -> {
+                activeBrush = BuiltInBrushes.SOFT_ERASER
+                strokeWidth = BuiltInBrushes.SOFT_ERASER.defaultWidth
+                strokeHardness = BuiltInBrushes.SOFT_ERASER.hardness
+                selectTool(ToolType.SOFT_ERASER)
+            }
             CanvasTool.SELECTION -> {}
         }
     }
@@ -1434,7 +1526,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         if (isPlaying || activeLayerId == 0L) return
         undoRedoManager.recordStrokeStart()
         val strategy = drawingToolContext.getStrategy(selectedTool)
-        strategy.startStroke(engine, drawingManager, activeLayerId, currentFrame, worldX, worldY, pressure, currentColorArgb, strokeWidth, strokeHardness)
+        strategy.startStroke(engine, drawingManager, activeLayerId, currentFrame, worldX, worldY, pressure, currentColorArgb, strokeWidth, strokeHardness, activeBrush)
         hasUnsavedChanges = true
         drawNonce++
     }
@@ -1442,7 +1534,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     fun addPoint(worldX: Float, worldY: Float, pressure: Float) {
         if (isPlaying || activeLayerId == 0L) return
         val strategy = drawingToolContext.getStrategy(selectedTool)
-        strategy.addPoint(engine, drawingManager, activeLayerId, currentFrame, worldX, worldY, pressure, currentColorArgb, strokeWidth, strokeHardness)
+        strategy.addPoint(engine, drawingManager, activeLayerId, currentFrame, worldX, worldY, pressure, currentColorArgb, strokeWidth, strokeHardness, activeBrush)
         hasUnsavedChanges = true
         drawNonce++
     }

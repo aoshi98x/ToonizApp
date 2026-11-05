@@ -1,5 +1,6 @@
 package com.colombianapps.toonizapp.ui.viewmodel
 
+import com.colombianapps.toonizapp.data.model.CustomBrush
 import uniffi.rust_core.AnimationEngine
 import uniffi.rust_core.ToolType
 
@@ -15,7 +16,8 @@ interface DrawingToolStrategy {
         pressure: Float,
         colorArgb: Int,
         strokeWidth: Float,
-        hardness: Float
+        hardness: Float,
+        brush: CustomBrush? = null
     )
     fun addPoint(
         engine: AnimationEngine,
@@ -27,7 +29,8 @@ interface DrawingToolStrategy {
         pressure: Float,
         colorArgb: Int,
         strokeWidth: Float,
-        hardness: Float
+        hardness: Float,
+        brush: CustomBrush? = null
     )
     fun endStroke(
         engine: AnimationEngine,
@@ -50,7 +53,8 @@ class PencilToolStrategy : DrawingToolStrategy {
         pressure: Float,
         colorArgb: Int,
         strokeWidth: Float,
-        hardness: Float
+        hardness: Float,
+        brush: CustomBrush?
     ) {
         engine.startStroke(x, y, pressure, toolType, colorArgb.toUInt(), strokeWidth)
         drawingManager.startPath(x, y, pressure)
@@ -66,10 +70,11 @@ class PencilToolStrategy : DrawingToolStrategy {
         pressure: Float,
         colorArgb: Int,
         strokeWidth: Float,
-        hardness: Float
+        hardness: Float,
+        brush: CustomBrush?
     ) {
         engine.addPoint(x, y, pressure)
-        drawingManager.addPathPoint(layerId, frameIndex, x, y, pressure, colorArgb, strokeWidth, toolType, hardness)
+        drawingManager.addPathPoint(layerId, frameIndex, x, y, pressure, colorArgb, strokeWidth, toolType, hardness, brush)
     }
 
     override fun endStroke(
@@ -93,9 +98,10 @@ class EraserToolStrategy(override val toolType: ToolType) : DrawingToolStrategy 
         pressure: Float,
         colorArgb: Int,
         strokeWidth: Float,
-        hardness: Float
+        hardness: Float,
+        brush: CustomBrush?
     ) {
-        val isSoft = (toolType == ToolType.SOFT_ERASER)
+        val isSoft = (toolType == ToolType.SOFT_ERASER || (brush != null && brush.blurRadius > 0f))
         engine.eraseAt(x, y, strokeWidth * 2.5f, hardness, isSoft)
         drawingManager.startPath(x, y, pressure)
     }
@@ -110,11 +116,12 @@ class EraserToolStrategy(override val toolType: ToolType) : DrawingToolStrategy 
         pressure: Float,
         colorArgb: Int,
         strokeWidth: Float,
-        hardness: Float
+        hardness: Float,
+        brush: CustomBrush?
     ) {
-        val isSoft = (toolType == ToolType.SOFT_ERASER)
+        val isSoft = (toolType == ToolType.SOFT_ERASER || (brush != null && brush.blurRadius > 0f))
         engine.eraseAt(x, y, strokeWidth * 2.5f, hardness, isSoft)
-        drawingManager.addPathPoint(layerId, frameIndex, x, y, pressure, 0, strokeWidth * 2.5f, toolType, hardness)
+        drawingManager.addPathPoint(layerId, frameIndex, x, y, pressure, 0, strokeWidth * 2.5f, toolType, hardness, brush)
     }
 
     override fun endStroke(

@@ -7,7 +7,6 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Redo
 import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.*
@@ -109,10 +108,21 @@ fun TopToolbar(
             // DYNAMIC TOOL CONTROLS PANEL
             when (viewModel.activeTool) {
                 CanvasTool.PENCIL -> {
-                    // Badge
-                    Surface(shape = RoundedCornerShape(3.dp), color = ActiveCyan, modifier = Modifier.height(30.dp)) {
-                        Box(modifier = Modifier.padding(horizontal = 8.dp), contentAlignment = Alignment.Center) {
-                            Text("✏️ Lápiz", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = BgDark)
+                    // Brush Badge
+                    Surface(
+                        shape = RoundedCornerShape(3.dp),
+                        color = ActiveCyan,
+                        modifier = Modifier
+                            .height(30.dp)
+                            .clickable { viewModel.openBrushStudio(viewModel.activeBrush) }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text("${viewModel.activeBrush.category.icon} ${viewModel.activeBrush.name}", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = BgDark)
+                            Icon(Icons.Default.Settings, contentDescription = "Ajustar Pincel", tint = BgDark, modifier = Modifier.size(12.dp))
                         }
                     }
 
@@ -165,9 +175,16 @@ fun TopToolbar(
                 }
                 CanvasTool.HARD_ERASER, CanvasTool.SOFT_ERASER -> {
                     // Badge
-                    Surface(shape = RoundedCornerShape(3.dp), color = ActiveCyan, modifier = Modifier.height(30.dp)) {
-                        Box(modifier = Modifier.padding(horizontal = 8.dp), contentAlignment = Alignment.Center) {
-                            val badge = if (viewModel.activeTool == CanvasTool.HARD_ERASER) "🧽 B. Duro" else "🖌️ B. Suave"
+                    Surface(
+                        shape = RoundedCornerShape(3.dp),
+                        color = ActiveCyan,
+                        modifier = Modifier.height(30.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier.padding(horizontal = 8.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            val badge = if (viewModel.activeTool == CanvasTool.HARD_ERASER) "🧽 Borrador Duro" else "🖌️ Borrador Suave"
                             Text(badge, fontSize = 11.sp, fontWeight = FontWeight.Bold, color = BgDark)
                         }
                     }
