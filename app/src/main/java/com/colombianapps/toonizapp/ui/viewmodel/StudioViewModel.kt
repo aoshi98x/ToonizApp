@@ -20,15 +20,12 @@ import com.colombianapps.toonizapp.data.model.BuiltInBrushes
 import com.colombianapps.toonizapp.data.model.CustomBrush
 import com.colombianapps.toonizapp.data.repository.BrushRepository
 import com.colombianapps.toonizapp.data.repository.ProjectRepository
-import org.json.JSONArray
-import org.json.JSONObject
 import uniffi.rust_core.AnimationEngine
 import uniffi.rust_core.Layer
 import uniffi.rust_core.OnionStroke
 import uniffi.rust_core.Stroke
 import uniffi.rust_core.ToolType
 import java.io.File
-import java.util.ArrayDeque
 import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.sin
@@ -101,10 +98,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     val undoRedoManager = UndoRedoManager(
         drawingManager = drawingManager,
         getActiveLayerId = { activeLayerId },
-        getCurrentFrame = { currentFrame },
-        onInvalidateCellCache = { invalidateCellCache() },
-        onSetUnsavedChanges = { hasUnsavedChanges = it },
-        onIncrementDrawNonce = { drawNonce++ }
+        getCurrentFrame = { currentFrame }
     )
 
     val drawingToolContext = DrawingToolContext()
@@ -182,30 +176,20 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     var rotation by mutableStateOf(0f)
         private set
 
-    var strokesVersion by mutableStateOf(0)
+    var isCanvasFlippedHorizontally by mutableStateOf(false)
         private set
 
-    var drawNonce by mutableStateOf(0)
-        private set
+    fun toggleCanvasFlipHorizontal() {
+        isCanvasFlippedHorizontally = !isCanvasFlippedHorizontally
+    }
 
     var currentFrame by mutableStateOf(1)
         private set
 
-    var totalTimelineFrames by mutableStateOf(240)
+    var layers by mutableStateOf<List<Layer>>(emptyList())
         private set
 
     var activeLayerId by mutableStateOf(0L)
-        private set
-
-    var layers by mutableStateOf(engine.getLayers())
-        private set
-
-    val isPlaying: Boolean get() = playbackManager.isPlaying
-
-    var onionSkinPast by mutableStateOf(1)
-        private set
-
-    var onionSkinFuture by mutableStateOf(0)
         private set
 
     var currentScreenPosition by mutableStateOf<Offset?>(null)
@@ -214,62 +198,66 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     var isPointerDown by mutableStateOf(false)
         private set
 
+    val isPlaying: Boolean get() = playbackManager.isPlaying
     val canUndo: Boolean get() = undoRedoManager.canUndo
     val canRedo: Boolean get() = undoRedoManager.canRedo
 
-    // Multi-Selection State for Timeline
-    val isSelectionMode: Boolean get() = selectionManager.isSelectionMode
-    val selectedFrames: Set<Int> get() = selectionManager.selectedFrames
-    val hasClipboardData: Boolean get() = selectionManager.hasClipboardData
-    val copiedEntries: List<ClipboardEntry> get() = selectionManager.copiedEntries
+    var drawNonce by mutableStateOf(0)
+        private set
 
+    var strokesVersion by mutableStateOf(0)
+        private set
+
+    var onionSkinPast by mutableStateOf(1)
+        private set
+
+    var onionSkinFuture by mutableStateOf(1)
+        private set
+
+    private val layerOpacityMap = mutableMapOf<Long, Float>()
+    private val frameCellCache = mutableMapOf<Pair<ULong, UInt>, FrameCellSummary>()
     private var autoSaveJob: Job? = null
 
-    // Layer Opacity Map (0.0 to 1.0) - MutableStateMap for Compose Observation!
-    private val layerOpacityMap = androidx.compose.runtime.mutableStateMapOf<Long, Float>()
-
-    // Undo & Redo History Stacks per (layerId, frameIndex) cell
-    private val undoMap = mutableMapOf<Long, ArrayDeque<Bitmap>>()
-    private val redoMap = mutableMapOf<Long, ArrayDeque<Bitmap>>()
-
-    // Cache to eliminate massive JNI overhead during TimelineView rendering
-    private val frameCellCache = mutableMapOf<Long, FrameCellSummary>()
-
-    init {
-        updateColorHsb(0f, 0f, 0f)
-        startAutoSave()
+    fun setPointerState(down: Boolean, screenPos: Offset?) {
+        isPointerDown = down
+        currentScreenPosition = if (down) screenPos else null
     }
 
-    fun getLayerOpacity(layerId: Long): Float {
-        return layerOpacityMap[layerId] ?: 1.0f
-    }
-
-    fun setLayerOpacity(layerId: Long, opacity: Float) {
-        val clamped = opacity.coerceIn(0f, 1f)
-        layerOpacityMap[layerId] = clamped
-        hasUnsavedChanges = true
+    fun restoreLayersState(newLayers: List<Layer>, activeId: Long) {
+        layers = newLayers
+        if (newLayers.any { it.id.toLong() == activeId }) {
+            activeLayerId = activeId
+            engine.setActiveLayer(activeId.toULong())
+        } else if (newLayers.isNotEmpty()) {
+            activeLayerId = newLayers.first().id.toLong()
+            engine.setActiveLayer(activeLayerId.toULong())
+        }
         drawNonce++
+        invalidateCellCache()
     }
 
-    fun restoreUnmodifiedSelection() {
-        val bounds = selectionBounds ?: return
-        val bmp = selectionBitmap ?: return
-        if (activeLayerId != 0L) {
-            val srcBmp = drawingManager.getBitmap(activeLayerId, currentFrame)
-            val canvas = android.graphics.Canvas(srcBmp)
-            canvas.drawBitmap(bmp, bounds.left, bounds.top, null)
-        }
-    }
+    fun startSelectionFromBounds(bounds: Rect) {
+        if (activeLayerId == 0L) return
+        val srcBmp = drawingManager.findBitmap(activeLayerId, currentFrame) ?: return
+        val left = bounds.left.toInt().coerceIn(0, srcBmp.width - 1)
+        val top = bounds.top.toInt().coerceIn(0, srcBmp.height - 1)
+        val right = bounds.right.toInt().coerceIn(left + 1, srcBmp.width)
+        val bottom = bounds.bottom.toInt().coerceIn(top + 1, srcBmp.height)
+        val width = right - left
+        val height = bottom - top
+        if (width <= 0 || height <= 0) return
 
-    fun clearSelectionBounds() {
-        if (isSelectionActive && selectionBitmap != null) {
-            restoreUnmodifiedSelection()
+        val extracted = Bitmap.createBitmap(srcBmp, left, top, width, height)
+        selectionBitmap = extracted
+        selectionBounds = Rect(left.toFloat(), top.toFloat(), right.toFloat(), bottom.toFloat())
+        isSelectionActive = true
+
+        val canvas = android.graphics.Canvas(srcBmp)
+        val clearPaint = android.graphics.Paint().apply {
+            xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.CLEAR)
         }
-        selectionPoints.clear()
-        isSelectionActive = false
-        selectionBounds = null
-        selectionBitmap?.recycle()
-        selectionBitmap = null
+        canvas.drawRect(left.toFloat(), top.toFloat(), right.toFloat(), bottom.toFloat(), clearPaint)
+
         selectionScaleX = 1f
         selectionScaleY = 1f
         selectionRotation = 0f
@@ -278,49 +266,190 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         isSelectionFlippedHorizontally = false
         isSelectionFlippedVertically = false
         activeHandle = SelectionHandle.NONE
+
         drawNonce++
     }
 
-    fun getPastDrawingFrames(layerId: ULong, currentFrame: Int, count: Int): List<Int> {
-        if (count <= 0 || currentFrame <= 1) return emptyList()
-        val result = mutableListOf<Int>()
-        var f = currentFrame - 1
-
-        while (f >= 1 && result.size < count) {
-            val summary = getCellSummary(layerId, f.toUInt())
-            if (summary.hasStrokes) {
-                val strokes = engine.getStrokesForLayerAndFrame(layerId, f.toUInt())
-                val startFrame = if (strokes.isNotEmpty()) strokes.first().frameIndex.toInt() else f
-                if (!result.contains(startFrame) && startFrame < currentFrame) {
-                    result.add(startFrame)
-                }
-                f = startFrame - 1
-            } else {
-                f--
-            }
+    fun finalizeSelectionArea(bounds: Rect) {
+        if (bounds.width > 2f && bounds.height > 2f) {
+            startSelectionFromBounds(bounds)
+        } else {
+            clearSelectionBounds()
         }
-        return result
     }
 
-    fun getFutureDrawingFrames(layerId: ULong, currentFrame: Int, count: Int): List<Int> {
-        if (count <= 0) return emptyList()
-        val result = mutableListOf<Int>()
-        var f = currentFrame + 1
+    fun getSelectionPivot(): Offset? {
+        val bounds = selectionBounds ?: return null
+        return Offset(bounds.center.x + selectionOffsetX, bounds.center.y + selectionOffsetY)
+    }
 
-        while (f <= totalTimelineFrames && result.size < count) {
-            val summary = getCellSummary(layerId, f.toUInt())
-            if (summary.hasStrokes) {
-                val strokes = engine.getStrokesForLayerAndFrame(layerId, f.toUInt())
-                val startFrame = if (strokes.isNotEmpty()) strokes.first().frameIndex.toInt() else f
-                if (!result.contains(startFrame) && startFrame > currentFrame) {
-                    result.add(startFrame)
-                }
-                f = startFrame + summary.exposure
-            } else {
-                f++
-            }
+    fun flipSelectionHorizontal() {
+        isSelectionFlippedHorizontally = !isSelectionFlippedHorizontally
+        drawNonce++
+    }
+
+    fun flipSelectionVertical() {
+        isSelectionFlippedVertically = !isSelectionFlippedVertically
+        drawNonce++
+    }
+
+    fun rotateSelection90() {
+        selectionRotation = (selectionRotation + 90f) % 360f
+        drawNonce++
+    }
+
+    fun startHandleDrag(sheetX: Float, sheetY: Float) {
+        val bounds = selectionBounds ?: return
+        val pivot = getSelectionPivot() ?: return
+
+        val dx = sheetX - pivot.x
+        val dy = sheetY - pivot.y
+        val distToPivot = hypot(dx, dy)
+
+        if (distToPivot < 15f) {
+            activeHandle = SelectionHandle.MOVE
+            return
         }
-        return result
+
+        val currentScaleX = selectionScaleX
+        val currentScaleY = selectionScaleY
+        val halfW = (bounds.width * currentScaleX) / 2f
+        val halfH = (bounds.height * currentScaleY) / 2f
+
+        val rad = Math.toRadians(-selectionRotation.toDouble())
+        val cosRad = cos(rad).toFloat()
+        val sinRad = sin(rad).toFloat()
+
+        val unRotX = dx * cosRad - dy * sinRad
+        val unRotY = dx * sinRad + dy * cosRad
+
+        val stemY = -halfH - 35f
+        if (hypot(unRotX, unRotY - stemY) < 25f) {
+            activeHandle = SelectionHandle.ROTATE
+            initialRotationOffset = Math.toDegrees(kotlin.math.atan2(dy.toDouble(), dx.toDouble())).toFloat() - selectionRotation
+            return
+        }
+
+        val handleRadius = 25f
+        val isTopLeft = hypot(unRotX - (-halfW), unRotY - (-halfH)) < handleRadius
+        val isTopRight = hypot(unRotX - halfW, unRotY - (-halfH)) < handleRadius
+        val isBottomLeft = hypot(unRotX - (-halfW), unRotY - halfH) < handleRadius
+        val isBottomRight = hypot(unRotX - halfW, unRotY - halfH) < handleRadius
+
+        when {
+            isTopLeft -> activeHandle = SelectionHandle.TOP_LEFT
+            isTopRight -> activeHandle = SelectionHandle.TOP_RIGHT
+            isBottomLeft -> activeHandle = SelectionHandle.BOTTOM_LEFT
+            isBottomRight -> activeHandle = SelectionHandle.BOTTOM_RIGHT
+            unRotX in -halfW..halfW && unRotY in -halfH..halfH -> activeHandle = SelectionHandle.MOVE
+            else -> activeHandle = SelectionHandle.NONE
+        }
+    }
+
+    fun handleSelectionDrag(deltaX: Float, deltaY: Float, sheetX: Float, sheetY: Float) {
+        val bounds = selectionBounds ?: return
+        val pivot = getSelectionPivot() ?: return
+
+        when (activeHandle) {
+            SelectionHandle.MOVE -> {
+                selectionOffsetX += deltaX
+                selectionOffsetY += deltaY
+            }
+            SelectionHandle.ROTATE -> {
+                val dx = sheetX - pivot.x
+                val dy = sheetY - pivot.y
+                val currentAngle = Math.toDegrees(kotlin.math.atan2(dy.toDouble(), dx.toDouble())).toFloat()
+                selectionRotation = (currentAngle - initialRotationOffset) % 360f
+            }
+            SelectionHandle.TOP_LEFT, SelectionHandle.TOP_RIGHT, SelectionHandle.BOTTOM_LEFT, SelectionHandle.BOTTOM_RIGHT -> {
+                val origW = bounds.width.coerceAtLeast(1f)
+                val origH = bounds.height.coerceAtLeast(1f)
+
+                val rad = Math.toRadians(-selectionRotation.toDouble())
+                val cosRad = cos(rad).toFloat()
+                val sinRad = sin(rad).toFloat()
+
+                val localDeltaX = deltaX * cosRad - deltaY * sinRad
+                val localDeltaY = deltaX * sinRad + deltaY * cosRad
+
+                val signX = if (activeHandle == SelectionHandle.TOP_RIGHT || activeHandle == SelectionHandle.BOTTOM_RIGHT) 1f else -1f
+                val signY = if (activeHandle == SelectionHandle.BOTTOM_LEFT || activeHandle == SelectionHandle.BOTTOM_RIGHT) 1f else -1f
+
+                val changeX = (localDeltaX * signX) / origW
+                val changeY = (localDeltaY * signY) / origH
+
+                val uniformChange = (changeX + changeY) / 2f
+
+                val newScaleX = (selectionScaleX + uniformChange).coerceIn(0.1f, 10f)
+                val newScaleY = (selectionScaleY + uniformChange).coerceIn(0.1f, 10f)
+
+                selectionScaleX = newScaleX
+                selectionScaleY = newScaleY
+            }
+            SelectionHandle.NONE -> {}
+        }
+        drawNonce++
+    }
+
+    fun transformSelectionByGesture(panX: Float, panY: Float, zoom: Float, rotationDeltaDegrees: Float) {
+        if (!isSelectionActive || selectionBitmap == null) return
+        selectionOffsetX += panX
+        selectionOffsetY += panY
+        selectionScaleX = (selectionScaleX * zoom).coerceIn(0.1f, 10f)
+        selectionScaleY = (selectionScaleY * zoom).coerceIn(0.1f, 10f)
+        selectionRotation = (selectionRotation + rotationDeltaDegrees) % 360f
+        drawNonce++
+    }
+
+    fun applySelectionTransform() {
+        val bounds = selectionBounds ?: return
+        val selBmp = selectionBitmap ?: return
+
+        val targetBmp = drawingManager.getBitmap(activeLayerId, currentFrame)
+        val canvas = android.graphics.Canvas(targetBmp)
+
+        val matrix = android.graphics.Matrix()
+        matrix.postTranslate(-selBmp.width / 2f, -selBmp.height / 2f)
+
+        val flipX = if (isSelectionFlippedHorizontally) -1f else 1f
+        val flipY = if (isSelectionFlippedVertically) -1f else 1f
+        matrix.postScale(selectionScaleX * flipX, selectionScaleY * flipY)
+        matrix.postRotate(selectionRotation)
+
+        val centerX = bounds.center.x + selectionOffsetX
+        val centerY = bounds.center.y + selectionOffsetY
+        matrix.postTranslate(centerX, centerY)
+
+        val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG or android.graphics.Paint.FILTER_BITMAP_FLAG)
+        canvas.drawBitmap(selBmp, matrix, paint)
+
+        hasUnsavedChanges = true
+        clearSelectionBounds()
+    }
+
+    fun clearSelectionBounds() {
+        selectionPoints.clear()
+        selectionBounds = null
+        selectionBitmap?.recycle()
+        selectionBitmap = null
+        isSelectionActive = false
+        activeHandle = SelectionHandle.NONE
+        drawNonce++
+    }
+
+    fun setLayerOpacity(layerId: Long, opacity: Float) {
+        val clamped = opacity.coerceIn(0f, 1f)
+        layerOpacityMap[layerId] = clamped
+        drawNonce++
+    }
+
+    fun getLayerOpacity(layerId: Long): Float {
+        return layerOpacityMap[layerId] ?: 1f
+    }
+
+    fun invalidateCellCache() {
+        frameCellCache.clear()
+        strokesVersion++
     }
 
     fun refreshBrushes() {
@@ -329,24 +458,26 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         availableBrushes.addAll(list)
     }
 
-    fun selectBrush(brush: CustomBrush) {
-        activeBrush = brush
-        strokeWidth = brush.defaultWidth
-        strokeHardness = brush.hardness
-        if (brush.isEraser) {
-            val eraserTool = if (brush.blurRadius > 0f) CanvasTool.SOFT_ERASER else CanvasTool.HARD_ERASER
-            selectCanvasTool(eraserTool)
-        } else {
-            selectCanvasTool(CanvasTool.PENCIL)
-        }
-    }
-
     fun openBrushLibrary() {
         isBrushLibraryOpen = true
     }
 
     fun closeBrushLibrary() {
         isBrushLibraryOpen = false
+    }
+
+    fun selectBrush(brush: CustomBrush) {
+        activeBrush = brush
+        strokeWidth = brush.defaultWidth
+        strokeHardness = brush.hardness
+        if (brush.isEraser) {
+            val eraserTool = if (brush.blurRadius > 0f) CanvasTool.SOFT_ERASER else CanvasTool.HARD_ERASER
+            activeTool = eraserTool
+            selectedTool = if (brush.blurRadius > 0f) ToolType.SOFT_ERASER else ToolType.HARD_ERASER
+        } else {
+            activeTool = CanvasTool.PENCIL
+            selectedTool = ToolType.PENCIL
+        }
     }
 
     fun openBrushStudio(brush: CustomBrush? = null) {
@@ -422,880 +553,37 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         clearSelectionBounds()
     }
 
-    fun flipSelectionHorizontal() {
-        isSelectionFlippedHorizontally = !isSelectionFlippedHorizontally
-        drawNonce++
-    }
-
-    fun flipSelectionVertical() {
-        isSelectionFlippedVertically = !isSelectionFlippedVertically
-        drawNonce++
-    }
-
-    /**
-     * Rota la selección activa en incrementos de 90 grados alrededor de su pivote central.
-     */
-    fun rotateSelection90() {
-        selectionRotation = (selectionRotation + 90f) % 360f
-        drawNonce++
-    }
-
-    /**
-     * Pivote de la selección (punto verde) en coordenadas de la hoja.
-     * Es el centro REAL del bitmap extraído + el desplazamiento acumulado.
-     * La UI debe usar esta misma función para dibujar el punto verde y los controladores.
-     */
-    fun getSelectionPivot(): Offset? {
-        val bounds = selectionBounds ?: return null
-        val bmp = selectionBitmap ?: return null
-        return Offset(
-            bounds.left + bmp.width / 2f + selectionOffsetX,
-            bounds.top + bmp.height / 2f + selectionOffsetY
-        )
-    }
-
-    /** Tamaño base (sin escalar) de la selección: siempre el del bitmap extraído. */
-    private fun selectionBaseSize(): Pair<Float, Float>? {
-        val bmp = selectionBitmap ?: return null
-        return bmp.width.coerceAtLeast(1).toFloat() to bmp.height.coerceAtLeast(1).toFloat()
-    }
-
-    /**
-     * Gesto de dos dedos sobre la selección (pellizco / rotación / arrastre).
-     * La rotación y el zoom se aplican SIEMPRE respecto al pivote de la selección,
-     * nunca respecto al centroide de los dedos.
-     *
-     * @param panX, panY desplazamiento del centroide en coordenadas de la hoja
-     * @param zoom factor multiplicativo del gesto
-     * @param rotationDeltaDegrees incremento de rotación del gesto, en grados (sentido horario positivo)
-     */
-    fun transformSelectionByGesture(panX: Float, panY: Float, zoom: Float, rotationDeltaDegrees: Float) {
-        if (!isSelectionActive || selectionBitmap == null) return
-        selectionRotation = ((selectionRotation + rotationDeltaDegrees) % 360f + 360f) % 360f
-        if (zoom > 0f && zoom != 1f) {
-            selectionScaleX = (selectionScaleX * zoom).coerceAtLeast(0.05f)
-            selectionScaleY = (selectionScaleY * zoom).coerceAtLeast(0.05f)
-        }
-        // Como el pivote es el centro, mover = sumar al offset (el centro rota sobre sí mismo)
-        //selectionOffsetX += panX
-        //selectionOffsetY += panY
-        drawNonce++
-    }
-
-    /**
-     * Detecta qué controlador de la herramienta de selección se presiona (esquinas, centro o manejador de rotación superior).
-     * Mapea las coordenadas del toque al espacio local rotado respecto al pivote central.
-     */
-    fun startHandleDrag(sheetX: Float, sheetY: Float) {
-        val (origW, origH) = selectionBaseSize() ?: return
-        val pivot = getSelectionPivot() ?: return
-        val scaledW = (origW * selectionScaleX).coerceAtLeast(10f)
-        val scaledH = (origH * selectionScaleY).coerceAtLeast(10f)
-
-        // Pivote (punto verde) = centro real de la selección
-        val centerX = pivot.x
-        val centerY = pivot.y
-
-        // Trasladar toque al pivote central (0,0)
-        val unRotX = sheetX - centerX
-        val unRotY = sheetY - centerY
-
-        // Des-rotar el punto de contacto para probar colisión con los manejadores en espacio local
-        val rad = Math.toRadians(-selectionRotation.toDouble())
-        val localX = (unRotX * cos(rad) - unRotY * sin(rad)).toFloat()
-        val localY = (unRotX * sin(rad) + unRotY * cos(rad)).toFloat()
-
-        val halfW = scaledW / 2f
-        val halfH = scaledH / 2f
-        val hitRadius = 35f
-
-        // Detección del manejador de rotación (ubicado a -35px sobre la parte superior central)
-        val isRotate = hypot(localX - 0f, localY - (-halfH - 35f)) < hitRadius
-        val isTL = hypot(localX - (-halfW), localY - (-halfH)) < hitRadius
-        val isTR = hypot(localX - halfW, localY - (-halfH)) < hitRadius
-        val isBL = hypot(localX - (-halfW), localY - halfH) < hitRadius
-        val isBR = hypot(localX - halfW, localY - halfH) < hitRadius
-
-        activeHandle = when {
-            isRotate -> SelectionHandle.ROTATE
-            isTL -> SelectionHandle.TOP_LEFT
-            isTR -> SelectionHandle.TOP_RIGHT
-            isBL -> SelectionHandle.BOTTOM_LEFT
-            isBR -> SelectionHandle.BOTTOM_RIGHT
-            localX in -halfW..halfW && localY in -halfH..halfH -> SelectionHandle.MOVE
-            else -> SelectionHandle.NONE
-        }
-
-        if (activeHandle == SelectionHandle.ROTATE) {
-            val touchAngle = Math.toDegrees(kotlin.math.atan2((sheetY - centerY).toDouble(), (sheetX - centerX).toDouble())).toFloat() + 90f
-            initialRotationOffset = (selectionRotation - touchAngle + 360f) % 360f
-        }
-    }
-
-    /**
-     * Procesa el arrastre continuo del controlador activo.
-     * Para ROTATE: Calcula el ángulo en grados entre el pivote central (punto verde) y la posición del dedo.
-     */
-    fun handleSelectionDrag(deltaX: Float, deltaY: Float, sheetX: Float = 0f, sheetY: Float = 0f) {
-        val (origW, origH) = selectionBaseSize() ?: return
-        val pivot = getSelectionPivot() ?: return
-        val centerX = pivot.x
-        val centerY = pivot.y
-
-        val curW = origW * selectionScaleX
-        val curH = origH * selectionScaleY
-
-        val rad = Math.toRadians(selectionRotation.toDouble())
-        val cosR = cos(rad).toFloat()
-        val sinR = sin(rad).toFloat()
-
-        // Proyectar deltaX y deltaY globales en los ejes locales rotados de la caja
-        val localDeltaX = deltaX * cosR + deltaY * sinR
-        val localDeltaY = -deltaX * sinR + deltaY * cosR
-
-        when (activeHandle) {
-            SelectionHandle.ROTATE -> {
-                val currentTouchAngle = Math.toDegrees(
-                    kotlin.math.atan2((sheetY - centerY).toDouble(), (sheetX - centerX).toDouble())
-                ).toFloat() + 90f
-
-                // ÚNICAMENTE actualiza el ángulo. Los offsets X/Y se mantienen intactos.
-                selectionRotation = (currentTouchAngle + initialRotationOffset + 360f) % 360f
-            }
-            SelectionHandle.MOVE -> {
-                selectionOffsetX += deltaX
-                selectionOffsetY += deltaY
-            }
-            SelectionHandle.BOTTOM_RIGHT -> {
-                val newW = (curW + localDeltaX).coerceAtLeast(10f)
-                val newH = (curH + localDeltaY).coerceAtLeast(10f)
-                val dW = newW - curW
-                val dH = newH - curH
-
-                val localCenterShiftX = dW / 2f
-                val localCenterShiftY = dH / 2f
-
-                val globalShiftX = localCenterShiftX * cosR - localCenterShiftY * sinR
-                val globalShiftY = localCenterShiftX * sinR + localCenterShiftY * cosR
-
-                selectionScaleX = newW / origW
-                selectionScaleY = newH / origH
-                selectionOffsetX += globalShiftX
-                selectionOffsetY += globalShiftY
-            }
-            SelectionHandle.BOTTOM_LEFT -> {
-                val newW = (curW - localDeltaX).coerceAtLeast(10f)
-                val newH = (curH + localDeltaY).coerceAtLeast(10f)
-                val dW = newW - curW
-                val dH = newH - curH
-
-                val localCenterShiftX = -dW / 2f
-                val localCenterShiftY = dH / 2f
-
-                val globalShiftX = localCenterShiftX * cosR - localCenterShiftY * sinR
-                val globalShiftY = localCenterShiftX * sinR + localCenterShiftY * cosR
-
-                selectionScaleX = newW / origW
-                selectionScaleY = newH / origH
-                selectionOffsetX += globalShiftX
-                selectionOffsetY += globalShiftY
-            }
-            SelectionHandle.TOP_RIGHT -> {
-                val newW = (curW + localDeltaX).coerceAtLeast(10f)
-                val newH = (curH - localDeltaY).coerceAtLeast(10f)
-                val dW = newW - curW
-                val dH = newH - curH
-
-                val localCenterShiftX = dW / 2f
-                val localCenterShiftY = -dH / 2f
-
-                val globalShiftX = localCenterShiftX * cosR - localCenterShiftY * sinR
-                val globalShiftY = localCenterShiftX * sinR + localCenterShiftY * cosR
-
-                selectionScaleX = newW / origW
-                selectionScaleY = newH / origH
-                selectionOffsetX += globalShiftX
-                selectionOffsetY += globalShiftY
-            }
-            SelectionHandle.TOP_LEFT -> {
-                val newW = (curW - localDeltaX).coerceAtLeast(10f)
-                val newH = (curH - localDeltaY).coerceAtLeast(10f)
-                val dW = newW - curW
-                val dH = newH - curH
-
-                val localCenterShiftX = -dW / 2f
-                val localCenterShiftY = -dH / 2f
-
-                val globalShiftX = localCenterShiftX * cosR - localCenterShiftY * sinR
-                val globalShiftY = localCenterShiftX * sinR + localCenterShiftY * cosR
-
-                selectionScaleX = newW / origW
-                selectionScaleY = newH / origH
-                selectionOffsetX += globalShiftX
-                selectionOffsetY += globalShiftY
-            }
-            else -> {}
-        }
-        drawNonce++
-    }
-
-    /**
-     * Aplica la transformación final (escala, rotación y traslación) sobre el mapa de bits del dibujo activo.
-     * La matriz pivota exactamente en el centro real de la selección (getSelectionPivot()) sin desplazamientos orbitales.
-     */
-    fun applySelectionTransform() {
-        val bounds = selectionBounds ?: return
-        val bmp = selectionBitmap ?: return
-
-        if (activeLayerId == 0L) return
-
-        val targetBmp = drawingManager.getBitmap(activeLayerId, currentFrame)
-        val canvas = android.graphics.Canvas(targetBmp)
-
-        // Obtenemos el pivote global fijos sobre el lienzo
-        val pivot = getSelectionPivot() ?: return
-
-        val matrix = android.graphics.Matrix().apply {
-            val scaleXVal = if (isSelectionFlippedHorizontally) -selectionScaleX else selectionScaleX
-            val scaleYVal = if (isSelectionFlippedVertically) -selectionScaleY else selectionScaleY
-
-            val localCenterX = bmp.width / 2f
-            val localCenterY = bmp.height / 2f
-
-            // 1. Alinear el centro del bitmap en el origen (0,0)
-            postTranslate(-localCenterX, -localCenterY)
-
-            // 2. Escalar respecto al origen (0,0)
-            postScale(scaleXVal, scaleYVal)
-
-            // 3. Rotar respecto al origen (0,0)
-            postRotate(selectionRotation)
-
-            // 4. Trasladar el origen (0,0) al pivote final en el lienzo (bounds + offset)
-            postTranslate(pivot.x, pivot.y)
-        }
-
-        val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG or android.graphics.Paint.FILTER_BITMAP_FLAG)
-        canvas.drawBitmap(bmp, matrix, paint)
-
-        selectionPoints.clear()
-        isSelectionActive = false
-        selectionBounds = null
-        selectionBitmap?.recycle()
-        selectionBitmap = null
-        selectionScaleX = 1f
-        selectionScaleY = 1f
-        selectionRotation = 0f
-        selectionOffsetX = 0f
-        selectionOffsetY = 0f
-        isSelectionFlippedHorizontally = false
-        isSelectionFlippedVertically = false
-        activeHandle = SelectionHandle.NONE
-        hasUnsavedChanges = true
-        drawNonce++
-        invalidateCellCache()
-    }
-
-    fun finalizeSelectionArea(bounds: Rect) {
-        if (activeLayerId == 0L || bounds.width <= 2f || bounds.height <= 2f) {
-            clearSelectionBounds()
-            return
-        }
-
-        val srcBmp = drawingManager.findBitmap(activeLayerId, currentFrame)
-        if (srcBmp == null || srcBmp.isRecycled) {
-            clearSelectionBounds()
-            return
-        }
-
-        // Rectángulo entero y recortado al lienzo: es la región REAL extraída.
-        // selectionBounds debe coincidir exactamente con el bitmap para que el pivote
-        // (centro de la selección) sea el correcto aunque se dibuje cerca de los bordes.
-        val left = kotlin.math.floor(bounds.left).toInt().coerceIn(0, srcBmp.width - 1)
-        val top = kotlin.math.floor(bounds.top).toInt().coerceIn(0, srcBmp.height - 1)
-        val right = kotlin.math.ceil(bounds.right).toInt().coerceIn(left + 1, srcBmp.width)
-        val bottom = kotlin.math.ceil(bounds.bottom).toInt().coerceIn(top + 1, srcBmp.height)
-        val width = right - left
-        val height = bottom - top
-
-        if (width <= 0 || height <= 0) {
-            clearSelectionBounds()
-            return
-        }
-
-        selectionBitmap = Bitmap.createBitmap(srcBmp, left, top, width, height)
-        selectionBounds = Rect(left.toFloat(), top.toFloat(), right.toFloat(), bottom.toFloat())
-        isSelectionActive = true
-
-        // Cut/Clear extracted pixels from source bitmap
-        val canvas = android.graphics.Canvas(srcBmp)
-        val clearPaint = android.graphics.Paint().apply {
-            xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.CLEAR)
-        }
-        canvas.drawRect(left.toFloat(), top.toFloat(), right.toFloat(), bottom.toFloat(), clearPaint)
-        drawNonce++
-    }
-
-    private fun updateColorArgb() {
-        currentColorArgb = currentColor.toArgb()
-    }
-
-    private fun invalidateCellCache() {
-        frameCellCache.clear()
-        strokesVersion++
-    }
-
-    private fun updateUndoRedoStates() {
-        undoRedoManager.updateUndoRedoStates()
-    }
-
-    fun stopPlayback() {
-        playbackManager.stopPlayback()
-        currentScreenPosition = null
-        isPointerDown = false
-    }
-
-    fun getMaxFrameWithStrokes(): Int {
-        var maxF = 1
-        for (layer in layers) {
-            val layerMax = drawingManager.getMaxFrame(layer.id.toLong())
-            if (layerMax > maxF) {
-                maxF = layerMax
-            }
-        }
-        val engineMax = engine.getMaxFrameWithStrokes().toInt()
-        return maxOf(maxF, engineMax, 1)
-    }
-
-    fun getCellSummary(layerId: ULong, frameIndex: UInt): FrameCellSummary {
-        val key = (layerId.toLong() shl 32) or (frameIndex.toLong() and 0xFFFFFFFFL)
-        return frameCellCache.getOrPut(key) {
-            val hasBmp = drawingManager.hasBitmap(layerId.toLong(), frameIndex.toInt())
-            val strokes = engine.getStrokesForLayerAndFrame(layerId, frameIndex)
-            val hasStrokes = hasBmp || strokes.isNotEmpty()
-            val exposure = if (strokes.isNotEmpty()) strokes.first().exposure.toInt() else 1
-            FrameCellSummary(hasStrokes, exposure)
-        }
-    }
-
-    // -------------------------------------------------------------------------
-    // TIMELINE MULTI-SELECTION & CLIPBOARD ACTIONS
-    // -------------------------------------------------------------------------
-    fun toggleFrameSelection(frame: Int) = selectionManager.toggleFrameSelection(frame)
-
-    fun clearSelection() = selectionManager.clearSelection()
-
-    fun copySelectedFrames() = selectionManager.copySelectedFrames()
-
-    fun deleteSelectedFrames() = selectionManager.deleteSelectedFrames()
-
-    fun deleteDrawingAtFrame(layerId: Long, frameIndex: Int) {
-        val strokes = engine.getStrokesForLayerAndFrame(layerId.toULong(), frameIndex.toUInt())
-        if (strokes.isNotEmpty()) {
-            val actualStartFrame = strokes.first().frameIndex.toInt()
-            val exp = strokes.first().exposure.toInt().coerceAtLeast(1)
-
-            // 1. Shift exposure in Rust engine FIRST (-exp reduces exposure to 0 and shifts subsequent frames left by exp)
-            engine.shiftExposure(layerId.toULong(), actualStartFrame.toUInt(), -exp)
-
-            // 2. Clear bitmap and shift subsequent bitmaps left in DrawingManager
-            drawingManager.clear(layerId, actualStartFrame)
-            drawingManager.shiftExposureBitmaps(layerId, actualStartFrame + exp, -exp, 0)
-        } else {
-            engine.shiftExposure(layerId.toULong(), frameIndex.toUInt(), -1)
-            drawingManager.clear(layerId, frameIndex)
-            drawingManager.shiftExposureBitmaps(layerId, frameIndex + 1, -1, 0)
-        }
-    }
-
-
-
-    fun pasteToSelectedFrames() {
-        if (activeLayerId == 0L || copiedEntries.isEmpty()) return
-
-        val targetFrames = if (selectedFrames.isNotEmpty()) selectedFrames.sorted() else listOf(currentFrame)
-        val startFrame = targetFrames.first()
-
-        for (entry in copiedEntries) {
-            val destFrame = startFrame + entry.relativeFrameIndex
-            val expToApply = entry.exposure.coerceAtLeast(1)
-
-            val strokes = engine.getStrokesForLayerAndFrame(activeLayerId.toULong(), destFrame.toUInt())
-            var eReplaced = 0
-
-            if (strokes.isNotEmpty()) {
-                val oldStartFrame = strokes.first().frameIndex.toInt()
-                val oldExposure = strokes.first().exposure.toInt()
-                val oldEndFrame = oldStartFrame + oldExposure - 1
-                val oldBmp = drawingManager.findBitmap(activeLayerId, destFrame)
-
-                eReplaced = (oldEndFrame - destFrame + 1).coerceAtLeast(1)
-
-                // If old drawing extends beyond pasted drawing, preserve remaining old drawing
-                if (oldEndFrame >= destFrame + expToApply && oldBmp != null) {
-                    val remainingStart = destFrame + expToApply
-                    val remainingExp = oldEndFrame - remainingStart + 1
-                    if (remainingExp > 0) {
-                        val copyOld = oldBmp.copy(Bitmap.Config.ARGB_8888, true)
-                        drawingManager.setBitmap(activeLayerId, remainingStart, copyOld)
-                        copyOld.recycle()
-                        engine.setActiveLayer(activeLayerId.toULong())
-                        engine.setCurrentFrame(remainingStart.toUInt())
-                        engine.startStroke(0f, 0f, 0.5f, ToolType.PENCIL, 0u, 1f)
-                        engine.endStroke()
-                        if (remainingExp > 1) {
-                            engine.shiftExposure(activeLayerId.toULong(), remainingStart.toUInt(), remainingExp - 1)
-                        }
-                    }
-                }
-            }
-
-            val deltaShift = expToApply - eReplaced
-            if (deltaShift > 0) {
-                // Shift subsequent drawings right to make room without overwriting them
-                val shiftStart = destFrame + eReplaced
-                drawingManager.shiftExposureBitmaps(activeLayerId, shiftStart, deltaShift, 0)
-                engine.shiftExposure(activeLayerId.toULong(), shiftStart.toUInt(), deltaShift)
-            }
-
-            drawingManager.clear(activeLayerId, destFrame)
-            engine.setActiveLayer(activeLayerId.toULong())
-            engine.setCurrentFrame(destFrame.toUInt())
-            engine.clearCurrentFrame()
-
-            if (entry.bitmap != null) {
-                val copyBmp = entry.bitmap.copy(Bitmap.Config.ARGB_8888, true)
-                drawingManager.setBitmap(activeLayerId, destFrame, copyBmp)
-                copyBmp.recycle()
-            }
-
-            engine.startStroke(0f, 0f, 0.5f, ToolType.PENCIL, 0u, 1f)
-            engine.endStroke()
-
-            if (expToApply > 1) {
-                engine.shiftExposure(activeLayerId.toULong(), destFrame.toUInt(), expToApply - 1)
-            }
-        }
-        updateCurrentFrame(startFrame)
-
-        hasUnsavedChanges = true
-        drawNonce++
-        clearSelection()
-        invalidateCellCache()
-    }
-
-    private fun startAutoSave() {
-        autoSaveJob = viewModelScope.launch {
-            while (true) {
-                delay(180_000L) // 3 minutes auto-save
-                if (hasUnsavedChanges && currentProject != null && !isPlaying) {
-                    saveProject()
-                }
-            }
-        }
-    }
-
-    fun loadProject(project: AnimationProject, onFinished: (() -> Unit)? = null) {
-        stopPlayback()
-        isLoading = true
-        currentProject = project
-        hasUnsavedChanges = false
-
-        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
-            try {
-                drawingManager.clearAll()
-                undoMap.values.forEach { stack -> stack.forEach { it.recycle() }; stack.clear() }
-                redoMap.values.forEach { stack -> stack.forEach { it.recycle() }; stack.clear() }
-                undoMap.clear()
-                redoMap.clear()
-
-                val context = getApplication<Application>()
-                val projectDir = File(context.filesDir, "project_drawings_${project.id}")
-                val projectJsonFile = File(projectDir, "project.json")
-
-                val savedLayerIds = mutableListOf<Long>()
-                val savedLayerNames = mutableListOf<String>()
-                val restoredExposures = mutableMapOf<String, Int>()
-
-                if (projectJsonFile.exists()) {
-                    try {
-                        val projObj = JSONObject(projectJsonFile.readText())
-                        if (projObj.has("totalTimelineFrames")) {
-                            totalTimelineFrames = projObj.getInt("totalTimelineFrames")
-                        }
-                        if (projObj.has("layers")) {
-                            val layersArray = projObj.getJSONArray("layers")
-                            for (i in 0 until layersArray.length()) {
-                                val layerObj = layersArray.getJSONObject(i)
-                                savedLayerIds.add(layerObj.getLong("id"))
-                                savedLayerNames.add(layerObj.getString("name"))
-                            }
-                        }
-                        if (projObj.has("drawings")) {
-                            val drawingsArray = projObj.getJSONArray("drawings")
-                            for (i in 0 until drawingsArray.length()) {
-                                val drawObj = drawingsArray.getJSONObject(i)
-                                val lId = drawObj.getLong("layerId")
-                                val fIndex = drawObj.getInt("frameIndex")
-                                val exp = drawObj.getInt("exposure")
-                                restoredExposures["${lId}_$fIndex"] = exp
-                            }
-                        }
-                    } catch (e: Exception) {
-                        e.printStackTrace()
-                    }
-                } else {
-                    val layersFile = File(projectDir, "layers.json")
-                    if (layersFile.exists()) {
-                        try {
-                            val jsonArray = JSONArray(layersFile.readText())
-                            for (i in 0 until jsonArray.length()) {
-                                savedLayerNames.add(jsonArray.getString(i))
-                            }
-                        } catch (e: Exception) {
-                            e.printStackTrace()
-                        }
-                    }
-                    val exposuresFile = File(projectDir, "exposures.json")
-                    if (exposuresFile.exists()) {
-                        try {
-                            val jsonArray = JSONArray(exposuresFile.readText())
-                            for (i in 0 until jsonArray.length()) {
-                                val obj = jsonArray.getJSONObject(i)
-                                val lId = obj.getLong("layerId")
-                                val fIndex = obj.getInt("frameIndex")
-                                val exp = obj.getInt("exposure")
-                                restoredExposures["${lId}_$fIndex"] = exp
-                            }
-                        } catch (e: Exception) {
-                            e.printStackTrace()
-                        }
-                    }
-                }
-
-                // Reset layers in Rust Engine & Build Layer ID Mapping
-                val existingLayers = engine.getLayers()
-                for (l in existingLayers) {
-                    engine.deleteLayer(l.id)
-                }
-
-                val layerIdMap = mutableMapOf<Long, Long>()
-                if (savedLayerNames.isNotEmpty()) {
-                    for (i in savedLayerNames.indices) {
-                        val newId = engine.addLayer(savedLayerNames[i])
-                        if (i in savedLayerIds.indices) {
-                            layerIdMap[savedLayerIds[i]] = newId.toLong()
-                        }
-                    }
-                } else {
-                    engine.addLayer("Nivel 1")
-                }
-
-                val layersSnapshot = engine.getLayers()
-                val activeLayerSnapshot = layersSnapshot.firstOrNull()?.id?.toLong() ?: 0L
-
-                // Load Bitmaps from disk with Layer ID Mapping!
-                val loadedCells = drawingManager.loadBitmapsWithLayerMapping(context, project.id, layerIdMap)
-
-                // Populate stroke markers and exposures in Rust Engine
-                for ((layerId, frameIndex) in loadedCells) {
-                    engine.setActiveLayer(layerId.toULong())
-                    engine.setCurrentFrame(frameIndex.toUInt())
-                    engine.startStroke(0f, 0f, 0.5f, ToolType.PENCIL, 0u, 1f)
-                    engine.endStroke()
-
-                    val origSavedId = layerIdMap.entries.firstOrNull { it.value == layerId }?.key ?: layerId
-                    val exp = restoredExposures["${origSavedId}_$frameIndex"] ?: restoredExposures["${layerId}_$frameIndex"] ?: 1
-                    if (exp > 1) {
-                        engine.shiftExposure(layerId.toULong(), frameIndex.toUInt(), exp - 1)
-                    }
-                }
-
-                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
-                    layers = layersSnapshot
-                    activeLayerId = activeLayerSnapshot
-                    engine.setActiveLayer(activeLayerId.toULong())
-                    engine.setCurrentFrame(1.toUInt())
-                    currentFrame = 1
-
-                    updateUndoRedoStates()
-                    invalidateCellCache()
-                }
-            } catch (e: Exception) {
-                e.printStackTrace()
-            } finally {
-                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
-                    isLoading = false
-                    onFinished?.invoke()
-                }
-            }
-        }
-    }
-
-    fun saveProject(onFinished: (() -> Unit)? = null) {
-        stopPlayback()
-        if (isSelectionActive && selectionBitmap != null) {
-            applySelectionTransform()
-        }
-        val proj = currentProject ?: return
-        isSaving = true
-        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
-            try {
-                projectRepository.saveProject(proj)
-                val context = getApplication<Application>()
-                val projectDir = File(context.filesDir, "project_drawings_${proj.id}")
-                if (!projectDir.exists()) {
-                    projectDir.mkdirs()
-                }
-
-                // Save unified project.json & track active drawing keys
-                val activeDrawingKeys = mutableSetOf<String>()
-                val projectJsonFile = File(projectDir, "project.json")
-                val projObj = JSONObject().apply {
-                    put("id", proj.id)
-                    put("name", proj.name)
-                    put("canvasWidth", proj.canvasWidth)
-                    put("canvasHeight", proj.canvasHeight)
-                    put("fps", proj.fps)
-                    put("totalTimelineFrames", totalTimelineFrames)
-
-                    val layersArray = JSONArray()
-                    for (layer in layers) {
-                        val layerObj = JSONObject().apply {
-                            put("id", layer.id)
-                            put("name", layer.name)
-                        }
-                        layersArray.put(layerObj)
-                    }
-                    put("layers", layersArray)
-
-                    val drawingsArray = JSONArray()
-                    for (layer in layers) {
-                        for (f in 1..totalTimelineFrames) {
-                            val strokes = engine.getStrokesForLayerAndFrame(layer.id, f.toUInt())
-                            val hasBmp = drawingManager.hasBitmap(layer.id.toLong(), f)
-                            if (hasBmp || strokes.isNotEmpty()) {
-                                val stroke = strokes.firstOrNull()
-                                if (stroke == null || stroke.frameIndex.toInt() == f) {
-                                    val drawingKey = "${layer.id}_$f"
-                                    activeDrawingKeys.add(drawingKey)
-                                    val drawObj = JSONObject().apply {
-                                        put("layerId", layer.id)
-                                        put("frameIndex", f)
-                                        put("exposure", stroke?.exposure?.toInt() ?: 1)
-                                        put("drawingId", drawingKey)
-                                    }
-                                    drawingsArray.put(drawObj)
-                                }
-                            }
-                        }
-                    }
-                    put("drawings", drawingsArray)
-                }
-                projectJsonFile.writeText(projObj.toString())
-
-                // Save bitmaps to disk
-                drawingManager.saveBitmaps(context, proj.id)
-
-                // Orphan File Cleanup: Delete any PNG file no longer in activeDrawingKeys
-                val files = projectDir.listFiles() ?: emptyArray()
-                for (file in files) {
-                    if (file.name.endsWith(".png")) {
-                        val keyName = file.name.removeSuffix(".png")
-                        if (!activeDrawingKeys.contains(keyName)) {
-                            file.delete()
-                        }
-                    }
-                }
-
-                hasUnsavedChanges = false
-            } catch (e: Exception) {
-                e.printStackTrace()
-            } finally {
-                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
-                    isSaving = false
-                    onFinished?.invoke()
-                }
-            }
-        }
-    }
-
-    private fun decodeGifFrames(context: android.content.Context, uri: android.net.Uri, canvasW: Int, canvasH: Int): List<Bitmap> {
-        val frames = mutableListOf<Bitmap>()
-        try {
-            val inputStream = context.contentResolver.openInputStream(uri) ?: return emptyList()
-            val movie = android.graphics.Movie.decodeStream(inputStream)
-            inputStream.close()
-
-            if (movie != null && movie.duration() > 0) {
-                val duration = movie.duration()
-                val frameInterval = 80 // ms per frame (~12.5 fps sequence)
-                val movieW = movie.width().coerceAtLeast(1)
-                val movieH = movie.height().coerceAtLeast(1)
-
-                val sheetW = canvasW * 0.85f
-                val sheetH = canvasH * 0.8f
-                val sheetCenterX = canvasW / 2f
-                val sheetCenterY = canvasH / 2f
-
-                val maxW = (sheetW - 100f).coerceAtLeast(10f)
-                val maxH = (sheetH - 100f).coerceAtLeast(10f)
-
-                val scale = kotlin.math.min(maxW / movieW.toFloat(), maxH / movieH.toFloat())
-                val scaledW = (movieW * scale).toInt().coerceAtLeast(1)
-                val scaledH = (movieH * scale).toInt().coerceAtLeast(1)
-
-                val left = sheetCenterX - (scaledW / 2f)
-                val top = sheetCenterY - (scaledH / 2f)
-
-                var time = 0
-                while (time < duration) {
-                    movie.setTime(time)
-                    val rawMovieBmp = Bitmap.createBitmap(movieW, movieH, Bitmap.Config.ARGB_8888)
-                    val rawCanvas = android.graphics.Canvas(rawMovieBmp)
-                    movie.draw(rawCanvas, 0f, 0f)
-
-                    val scaledMovieBmp = Bitmap.createScaledBitmap(rawMovieBmp, scaledW, scaledH, true)
-                    rawMovieBmp.recycle()
-
-                    val frameBmp = Bitmap.createBitmap(canvasW, canvasH, Bitmap.Config.ARGB_8888)
-                    val finalCanvas = android.graphics.Canvas(frameBmp)
-                    finalCanvas.drawBitmap(scaledMovieBmp, left, top, null)
-                    scaledMovieBmp.recycle()
-
-                    frames.add(frameBmp)
-                    time += frameInterval
-                }
-            }
-        } catch (e: Exception) {
-            e.printStackTrace()
-        }
-        return frames
-    }
-
-    fun importImageToNewLayer(context: android.content.Context, uri: android.net.Uri) {
-        try {
-            val canvasW = currentProject?.canvasWidth ?: 1920
-            val canvasH = currentProject?.canvasHeight ?: 1080
-
-            val sheetW = canvasW * 0.85f
-            val sheetH = canvasH * 0.8f
-            val sheetCenterX = canvasW / 2f
-            val sheetCenterY = canvasH / 2f
-
-            val gifFrames = decodeGifFrames(context, uri, canvasW, canvasH)
-
-            if (gifFrames.size > 1) {
-                val layerName = "GIF ${layers.size + 1}"
-                val newLayerId = engine.addLayer(layerName)
-                layers = engine.getLayers()
-                setActiveLayer(newLayerId.toLong())
-
-                gifFrames.forEachIndexed { i, frameBmp ->
-                    val targetFrame = currentFrame + i
-                    if (targetFrame <= totalTimelineFrames) {
-                        drawingManager.setBitmap(newLayerId.toLong(), targetFrame, frameBmp)
-                        engine.setActiveLayer(newLayerId)
-                        engine.setCurrentFrame(targetFrame.toUInt())
-                        engine.startStroke(0f, 0f, 0.5f, ToolType.PENCIL, 0u, 1f)
-                        engine.endStroke()
-                    }
-                    frameBmp.recycle()
-                }
-
-                engine.setActiveLayer(newLayerId)
-                engine.setCurrentFrame(currentFrame.toUInt())
-                hasUnsavedChanges = true
-                drawNonce++
-                invalidateCellCache()
-            } else {
-                val inputStream = context.contentResolver.openInputStream(uri) ?: return
-                val originalBmp = android.graphics.BitmapFactory.decodeStream(inputStream)
-                inputStream.close()
-                if (originalBmp == null) return
-
-                val origW = originalBmp.width.coerceAtLeast(1)
-                val origH = originalBmp.height.coerceAtLeast(1)
-
-                val maxW = (sheetW - 100f).coerceAtLeast(10f)
-                val maxH = (sheetH - 100f).coerceAtLeast(10f)
-
-                val scale = kotlin.math.min(maxW / origW.toFloat(), maxH / origH.toFloat())
-                val scaledW = (origW * scale).toInt().coerceAtLeast(1)
-                val scaledH = (origH * scale).toInt().coerceAtLeast(1)
-
-                val left = sheetCenterX - (scaledW / 2f)
-                val top = sheetCenterY - (scaledH / 2f)
-
-                val composedBmp = Bitmap.createBitmap(canvasW, canvasH, Bitmap.Config.ARGB_8888)
-                val canvas = android.graphics.Canvas(composedBmp)
-
-                val scaledBmp = Bitmap.createScaledBitmap(originalBmp, scaledW, scaledH, true)
-                originalBmp.recycle()
-
-                canvas.drawBitmap(scaledBmp, left, top, null)
-                scaledBmp.recycle()
-
-                val layerName = "Imagen ${layers.size + 1}"
-                val newLayerId = engine.addLayer(layerName)
-                layers = engine.getLayers()
-                setActiveLayer(newLayerId.toLong())
-
-                drawingManager.setBitmap(newLayerId.toLong(), currentFrame, composedBmp)
-
-                engine.setActiveLayer(newLayerId)
-                engine.setCurrentFrame(currentFrame.toUInt())
-                engine.startStroke(0f, 0f, 0.5f, ToolType.PENCIL, 0u, 1f)
-                engine.endStroke()
-
-                // Activate automatic selection transform mode
-                activeTool = CanvasTool.SELECTION
-                activeSelectionType = SelectionType.RECTANGLE
-                val exLeft = left.toInt().coerceIn(0, canvasW - 1)
-                val exTop = top.toInt().coerceIn(0, canvasH - 1)
-                val exW = scaledW.coerceIn(1, canvasW - exLeft)
-                val exH = scaledH.coerceIn(1, canvasH - exTop)
-                val extracted = Bitmap.createBitmap(composedBmp, exLeft, exTop, exW, exH)
-                composedBmp.recycle()
-                selectionBitmap = extracted
-                // Los bounds coinciden exactamente con el bitmap extraído (pivote = su centro)
-                selectionBounds = Rect(
-                    exLeft.toFloat(), exTop.toFloat(),
-                    (exLeft + exW).toFloat(), (exTop + exH).toFloat()
-                )
-                isSelectionActive = true
-
-                // Clear layer bitmap in DrawingManager so no duplicate background ghost image remains!
-                val layerBmp = drawingManager.getBitmap(newLayerId.toLong(), currentFrame)
-                val layerCanvas = android.graphics.Canvas(layerBmp)
-                layerCanvas.drawColor(android.graphics.Color.TRANSPARENT, android.graphics.PorterDuff.Mode.CLEAR)
-
-                hasUnsavedChanges = true
-                drawNonce++
-                invalidateCellCache()
-            }
-        } catch (e: Exception) {
-            e.printStackTrace()
-        }
-    }
-
     fun selectTool(tool: ToolType) {
         selectedTool = tool
     }
 
-    fun selectColor(color: Color) {
+    fun updateColor(color: Color) {
         currentColor = color
-        updateColorArgb()
-        hasUnsavedChanges = true
+        currentColorArgb = color.toArgb()
+
+        val hsv = FloatArray(3)
+        android.graphics.Color.colorToHSV(currentColorArgb, hsv)
+        toolHue = hsv[0]
+        toolSaturation = hsv[1]
+        toolBrightness = hsv[2]
     }
 
-    fun updateColorHsb(h: Float, s: Float, b: Float) {
-        toolHue = h
-        toolSaturation = s
-        toolBrightness = b
-        currentColor = Color.hsv(h, s, b)
-        updateColorArgb()
-        hasUnsavedChanges = true
+    fun setHue(h: Float) {
+        toolHue = h.coerceIn(0f, 360f)
+        val hsv = floatArrayOf(toolHue, toolSaturation, toolBrightness)
+        updateColor(Color.hsv(hsv[0], hsv[1], hsv[2]))
+    }
+
+    fun setSaturation(s: Float) {
+        toolSaturation = s.coerceIn(0f, 1f)
+        val hsv = floatArrayOf(toolHue, toolSaturation, toolBrightness)
+        updateColor(Color.hsv(hsv[0], hsv[1], hsv[2]))
+    }
+
+    fun setBrightness(b: Float) {
+        toolBrightness = b.coerceIn(0f, 1f)
+        val hsv = floatArrayOf(toolHue, toolSaturation, toolBrightness)
+        updateColor(Color.hsv(hsv[0], hsv[1], hsv[2]))
     }
 
     fun updateStrokeWidth(width: Float) {
@@ -1306,32 +594,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         strokeHardness = hardness.coerceIn(0f, 1f)
     }
 
-    fun setHue(hue: Float) {
-        toolHue = hue.coerceIn(0f, 360f)
-        currentColor = Color.hsv(toolHue, toolSaturation, toolBrightness)
-        updateColorArgb()
-        hasUnsavedChanges = true
-    }
-
-    fun setSaturation(sat: Float) {
-        toolSaturation = sat.coerceIn(0f, 1f)
-        currentColor = Color.hsv(toolHue, toolSaturation, toolBrightness)
-        updateColorArgb()
-        hasUnsavedChanges = true
-    }
-
-    fun setBrightness(bri: Float) {
-        toolBrightness = bri.coerceIn(0f, 1f)
-        currentColor = Color.hsv(toolHue, toolSaturation, toolBrightness)
-        updateColorArgb()
-        hasUnsavedChanges = true
-    }
-
-    fun updateTransform(newScale: Float, newPanX: Float, newPanY: Float, newRotation: Float) {
-        scale = newScale.coerceIn(0.2f, 10f)
-        offsetX = newPanX
-        offsetY = newPanY
-        rotation = newRotation
+    fun updateTransform(newScale: Float, newOffsetX: Float, newOffsetY: Float, newRotation: Float) {
+        scale = newScale.coerceIn(0.1f, 10f)
+        offsetX = newOffsetX
+        offsetY = newOffsetY
+        rotation = newRotation % 360f
     }
 
     fun resetTransform() {
@@ -1339,21 +606,149 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         offsetX = 0f
         offsetY = 0f
         rotation = 0f
+        isCanvasFlippedHorizontally = false
     }
 
     fun updateCurrentFrame(frame: Int) {
         if (isSelectionActive && selectionBitmap != null) {
             applySelectionTransform()
         }
-        currentFrame = frame.coerceIn(1, totalTimelineFrames)
-        engine.setCurrentFrame(currentFrame.toUInt())
-        updateUndoRedoStates()
-        invalidateCellCache()
+
+        val maxAllowed = (getMaxFrameWithStrokes() + 1).coerceAtLeast(1)
+        val clamped = frame.coerceIn(1, maxAllowed)
+        if (clamped != currentFrame) {
+            currentFrame = clamped
+            engine.setCurrentFrame(clamped.toUInt())
+            strokesVersion++
+            drawNonce++
+        }
     }
 
-    fun expandTimeline() {
-        if (totalTimelineFrames < 240) {
-            totalTimelineFrames = (totalTimelineFrames + 24).coerceAtMost(240)
+    fun startAutoSaveLoop() {
+        autoSaveJob?.cancel()
+        autoSaveJob = viewModelScope.launch {
+            while (true) {
+                delay(180_000L) // 3 minutos
+                if (hasUnsavedChanges && currentProject != null && !isSaving) {
+                    saveProjectInternal(showIndicator = false)
+                }
+            }
+        }
+    }
+
+    private suspend fun saveProjectInternal(showIndicator: Boolean) {
+        val proj = currentProject ?: return
+        if (showIndicator) isSaving = true
+
+        try {
+            val updatedProject = proj.copy(lastModified = System.currentTimeMillis())
+            projectRepository.saveProject(updatedProject)
+            drawingManager.saveBitmaps(getApplication(), proj.id)
+            hasUnsavedChanges = false
+        } catch (e: Exception) {
+            e.printStackTrace()
+        } finally {
+            if (showIndicator) isSaving = false
+        }
+    }
+
+    fun saveProject(onComplete: (() -> Unit)? = null) {
+        viewModelScope.launch {
+            saveProjectInternal(showIndicator = true)
+            onComplete?.invoke()
+        }
+    }
+
+    val isSelectionMode get() = selectionManager.isSelectionMode
+    val selectedFrames get() = selectionManager.selectedFrames
+    val hasClipboardData get() = selectionManager.hasClipboardData
+
+    fun toggleFrameSelection(frame: Int) = selectionManager.toggleFrameSelection(frame)
+    fun copySelectedFrames() = selectionManager.copySelectedFrames()
+    fun pasteToSelectedFrames() = selectionManager.pasteToSelectedFrames()
+    fun deleteSelectedFrames() = selectionManager.deleteSelectedFrames()
+    fun clearSelection() = selectionManager.clearSelection()
+    fun duplicateCurrentFrame() = selectionManager.duplicateCurrentFrame()
+
+    val totalTimelineFrames: Int
+        get() = (getMaxFrameWithStrokes() + 10).coerceAtLeast(24)
+
+    fun loadProject(project: AnimationProject) {
+        isLoading = true
+        currentProject = project
+        engine.clearCurrentFrame()
+        drawingManager.clearAll()
+        undoRedoManager.clear()
+
+        viewModelScope.launch {
+            try {
+                var loadedLayers = engine.getLayers()
+
+                if (loadedLayers.isEmpty()) {
+                    engine.addLayer("Nivel 1")
+                    loadedLayers = engine.getLayers()
+                }
+
+                layers = loadedLayers
+                val firstId = loadedLayers.firstOrNull()?.id?.toLong() ?: 0L
+                activeLayerId = firstId
+                engine.setActiveLayer(firstId.toULong())
+
+                drawingManager.loadBitmaps(getApplication(), project.id)
+
+                currentFrame = 1
+                engine.setCurrentFrame(1u)
+                hasUnsavedChanges = false
+                startAutoSaveLoop()
+            } catch (e: Exception) {
+                e.printStackTrace()
+            } finally {
+                isLoading = false
+                drawNonce++
+                invalidateCellCache()
+            }
+        }
+    }
+
+    fun importImageToNewLayer(context: android.content.Context, uri: android.net.Uri) {
+        viewModelScope.launch {
+            isLoading = true
+            try {
+                val inputStream = context.contentResolver.openInputStream(uri) ?: return@launch
+                val decodedBmp = android.graphics.BitmapFactory.decodeStream(inputStream) ?: return@launch
+                inputStream.close()
+
+                val proj = currentProject ?: return@launch
+                val targetW = proj.canvasWidth
+                val targetH = proj.canvasHeight
+
+                val scaledBmp = android.graphics.Bitmap.createScaledBitmap(decodedBmp, targetW, targetH, true)
+                decodedBmp.recycle()
+
+                val beforeLayers = layers.toList()
+                val beforeActiveId = activeLayerId
+
+                val layerName = "Imagen ${layers.size + 1}"
+                val newLayerId = engine.addLayer(layerName)
+
+                drawingManager.setBitmap(newLayerId.toLong(), currentFrame, scaledBmp)
+                scaledBmp.recycle()
+
+                layers = engine.getLayers()
+                setActiveLayer(newLayerId.toLong())
+
+                undoRedoManager.recordAction(
+                    LayerStateAction(beforeLayers, layers.toList(), beforeActiveId, newLayerId.toLong())
+                )
+
+                hasUnsavedChanges = true
+                drawNonce++
+                invalidateCellCache()
+            } catch (e: Exception) {
+                e.printStackTrace()
+            } finally {
+                isLoading = false
+            }
         }
     }
 
@@ -1363,15 +758,23 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
         activeLayerId = layerId
         engine.setActiveLayer(layerId.toULong())
-        updateUndoRedoStates()
+        drawNonce++
         invalidateCellCache()
     }
 
     fun addLayer() {
+        val beforeLayers = layers.toList()
+        val beforeActiveId = activeLayerId
+
         val newName = "Nivel ${layers.size + 1}"
         val newId = engine.addLayer(newName)
         layers = engine.getLayers()
         setActiveLayer(newId.toLong())
+
+        undoRedoManager.recordAction(
+            LayerStateAction(beforeLayers, layers.toList(), beforeActiveId, newId.toLong())
+        )
+
         hasUnsavedChanges = true
         invalidateCellCache()
     }
@@ -1390,6 +793,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun moveLayerToIndex(layerId: Long, newIndex: Int) {
+        val beforeLayers = layers.toList()
+        val beforeActiveId = activeLayerId
+
         val mutableLayers = layers.toMutableList()
         val currentIndex = mutableLayers.indexOfFirst { it.id.toLong() == layerId }
         if (currentIndex < 0) return
@@ -1406,6 +812,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
         engine.setActiveLayer(activeLayerId.toULong())
 
+        undoRedoManager.recordAction(
+            LayerStateAction(beforeLayers, layers.toList(), beforeActiveId, activeLayerId)
+        )
+
         hasUnsavedChanges = true
         strokesVersion++
         drawNonce++
@@ -1413,18 +823,34 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun renameLayer(layerId: Long, newName: String) {
+        val beforeLayers = layers.toList()
+        val beforeActiveId = activeLayerId
+
         val cleanName = if (newName.isBlank()) "Nivel Sin Nombre" else newName
         layers = layers.map {
             if (it.id.toLong() == layerId) Layer(it.id, cleanName) else it
         }
+
+        undoRedoManager.recordAction(
+            LayerStateAction(beforeLayers, layers.toList(), beforeActiveId, activeLayerId)
+        )
+
         hasUnsavedChanges = true
     }
 
     fun deleteLayer(layerId: Long) {
+        val beforeLayers = layers.toList()
+        val beforeActiveId = activeLayerId
+
         engine.deleteLayer(layerId.toULong())
         layers = engine.getLayers()
         activeLayerId = layers.firstOrNull()?.id?.toLong() ?: 0L
         engine.setActiveLayer(activeLayerId.toULong())
+
+        undoRedoManager.recordAction(
+            LayerStateAction(beforeLayers, layers.toList(), beforeActiveId, activeLayerId)
+        )
+
         hasUnsavedChanges = true
         invalidateCellCache()
     }
@@ -1441,68 +867,133 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
 
-        var strokes = engine.getStrokesForLayerAndFrame(activeLayerId.toULong(), currentFrame.toUInt())
-        if (strokes.isEmpty() && drawingManager.hasBitmap(activeLayerId, currentFrame)) {
-            engine.setActiveLayer(activeLayerId.toULong())
-            engine.setCurrentFrame(currentFrame.toUInt())
-            engine.startStroke(0f, 0f, 0.5f, ToolType.PENCIL, 0u, 1f)
-            engine.endStroke()
-            strokes = engine.getStrokesForLayerAndFrame(activeLayerId.toULong(), currentFrame.toUInt())
-        }
+        val startFrame = getDrawingStartFrame(activeLayerId, currentFrame)
+        val currentExp = summary.exposure
+        val newExp = (currentExp + delta).coerceAtLeast(1)
+        if (newExp == currentExp) return
 
-        if (strokes.isEmpty()) return
-
-        val actualStartFrame = strokes.first().frameIndex.toInt()
-        val currentExp = strokes.first().exposure.toInt()
-
-        // If trying to decrease exposure and exposure is already <= 1, do nothing!
-        if (delta < 0 && currentExp <= 1) return
-
-        drawingManager.shiftExposureBitmaps(activeLayerId, actualStartFrame, delta, currentExp)
-        engine.shiftExposure(activeLayerId.toULong(), actualStartFrame.toUInt(), delta)
+        drawingManager.shiftExposureBitmaps(activeLayerId, startFrame, delta, currentExp)
+        engine.shiftExposure(activeLayerId.toULong(), startFrame.toUInt(), newExp)
 
         hasUnsavedChanges = true
+        strokesVersion++
         drawNonce++
         invalidateCellCache()
+    }
+
+    fun getDrawingStartFrame(layerId: Long, frame: Int): Int {
+        var start = frame
+        while (start > 1) {
+            val prevSummary = getCellSummary(layerId.toULong(), (start - 1).toUInt())
+            if (!prevSummary.hasStrokes) break
+            val prevStart = start - 1
+            if (prevStart + prevSummary.exposure - 1 >= frame) {
+                start = prevStart
+            } else {
+                break
+            }
+        }
+        return start
+    }
+
+    fun getCellSummary(layerId: ULong, frameIndex: UInt): FrameCellSummary {
+        val key = Pair(layerId, frameIndex)
+        return frameCellCache.getOrPut(key) {
+            val hasBmp = drawingManager.hasBitmap(layerId.toLong(), frameIndex.toInt())
+            val strokes = engine.getStrokesForFrame(frameIndex)
+            val hasStrokes = hasBmp || strokes.isNotEmpty()
+            FrameCellSummary(hasStrokes, 1)
+        }
+    }
+
+    fun getPastDrawingFrames(layerId: ULong, currentFrame: Int, pastCount: Int): List<Int> {
+        val result = mutableListOf<Int>()
+        var searchFrame = currentFrame - 1
+        while (searchFrame >= 1 && result.size < pastCount) {
+            val summary = getCellSummary(layerId, searchFrame.toUInt())
+            if (summary.hasStrokes) {
+                val startF = getDrawingStartFrame(layerId.toLong(), searchFrame)
+                if (!result.contains(startF)) {
+                    result.add(startF)
+                }
+                searchFrame = startF - 1
+            } else {
+                searchFrame--
+            }
+        }
+        return result
+    }
+
+    fun getFutureDrawingFrames(layerId: ULong, currentFrame: Int, futureCount: Int): List<Int> {
+        val result = mutableListOf<Int>()
+        val maxF = getMaxFrameWithStrokes() + 10
+        var searchFrame = currentFrame + 1
+        while (searchFrame <= maxF && result.size < futureCount) {
+            val summary = getCellSummary(layerId, searchFrame.toUInt())
+            if (summary.hasStrokes) {
+                val startF = getDrawingStartFrame(layerId.toLong(), searchFrame)
+                if (!result.contains(startF)) {
+                    result.add(startF)
+                }
+                val exp = summary.exposure
+                searchFrame = startF + exp
+            } else {
+                searchFrame++
+            }
+        }
+        return result
+    }
+
+    fun getMaxFrameWithStrokes(): Int {
+        var maxF = 1
+        for (layer in layers) {
+            val layerMax = drawingManager.getMaxFrame(layer.id.toLong())
+            if (layerMax > maxF) maxF = layerMax
+        }
+        return maxF
     }
 
     fun createNewDrawingAtCurrentFrame() {
         if (activeLayerId == 0L) return
         val summary = getCellSummary(activeLayerId.toULong(), currentFrame.toUInt())
-        if (!summary.hasStrokes) {
-            drawingManager.getBitmap(activeLayerId, currentFrame)
-            engine.setActiveLayer(activeLayerId.toULong())
-            engine.setCurrentFrame(currentFrame.toUInt())
-            engine.startStroke(0f, 0f, 0.5f, ToolType.PENCIL, 0u, 1f)
-            engine.endStroke()
-            hasUnsavedChanges = true
-            drawNonce++
-            invalidateCellCache()
+        val actualStartFrame = getDrawingStartFrame(activeLayerId, currentFrame)
+
+        if (summary.hasStrokes && actualStartFrame != currentFrame) {
+            val exp = summary.exposure
+            val remainingStart = currentFrame
+            val remainingExp = (actualStartFrame + exp) - currentFrame
+
+            val sourceBmp = drawingManager.findBitmap(activeLayerId, actualStartFrame)
+            val copyOld = sourceBmp?.copy(Bitmap.Config.ARGB_8888, true)
+
+            drawingManager.shiftExposureBitmaps(activeLayerId, actualStartFrame + exp, 0, 0)
+            drawingManager.setBitmap(activeLayerId, remainingStart, copyOld)
+
+            engine.shiftExposure(activeLayerId.toULong(), actualStartFrame.toUInt(), currentFrame - actualStartFrame)
+            engine.shiftExposure(activeLayerId.toULong(), remainingStart.toUInt(), remainingExp)
         }
+
+        drawingManager.getBitmap(activeLayerId, currentFrame)
+        hasUnsavedChanges = true
+        drawNonce++
+        invalidateCellCache()
     }
 
-    fun duplicateCurrentFrame() {
-        if (activeLayerId == 0L) return
-        val sourceFrame = currentFrame
-        val targetFrame = currentFrame + 1
+    fun deleteDrawingAtFrame(layerId: Long, frameIndex: Int) {
+        val summary = getCellSummary(layerId.toULong(), frameIndex.toUInt())
+        val actualStartFrame = getDrawingStartFrame(layerId, frameIndex)
+        val exp = summary.exposure
 
-        val summaryNext = getCellSummary(activeLayerId.toULong(), targetFrame.toUInt())
-        if (summaryNext.hasStrokes) {
-            drawingManager.shiftExposureBitmaps(activeLayerId, targetFrame, 1, 1)
-            engine.shiftExposure(activeLayerId.toULong(), targetFrame.toUInt(), 1)
+        if (actualStartFrame < frameIndex) {
+            val newExp = frameIndex - actualStartFrame
+            engine.shiftExposure(layerId.toULong(), actualStartFrame.toUInt(), newExp)
+            val deltaShift = -(exp - newExp)
+            drawingManager.shiftExposureBitmaps(layerId, actualStartFrame + exp, deltaShift, 0)
+        } else {
+            drawingManager.clear(layerId, actualStartFrame)
+            drawingManager.shiftExposureBitmaps(layerId, actualStartFrame + exp, -exp, 0)
         }
 
-        val sourceBmp = drawingManager.getBitmap(activeLayerId, sourceFrame)
-        val copyBmp = sourceBmp.copy(Bitmap.Config.ARGB_8888, true)
-        drawingManager.setBitmap(activeLayerId, targetFrame, copyBmp)
-        copyBmp.recycle()
-
-        engine.setActiveLayer(activeLayerId.toULong())
-        engine.setCurrentFrame(targetFrame.toUInt())
-        engine.startStroke(0f, 0f, 0.5f, ToolType.PENCIL, 0u, 1f)
-        engine.endStroke()
-
-        updateCurrentFrame(targetFrame)
         hasUnsavedChanges = true
         drawNonce++
         invalidateCellCache()
@@ -1520,6 +1011,14 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun togglePlayback() {
         playbackManager.togglePlayback()
+    }
+
+    fun startPlayback() {
+        playbackManager.startPlayback()
+    }
+
+    fun stopPlayback() {
+        playbackManager.stopPlayback()
     }
 
     fun startStroke(worldX: Float, worldY: Float, pressure: Float) {
@@ -1543,79 +1042,36 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         if (isPlaying || activeLayerId == 0L) return
         val strategy = drawingToolContext.getStrategy(selectedTool)
         strategy.endStroke(engine, drawingManager, activeLayerId, currentFrame)
+        undoRedoManager.recordStrokeEnd()
         hasUnsavedChanges = true
-        updateUndoRedoStates()
+        drawNonce++
         invalidateCellCache()
     }
 
     fun undo() {
-        if (activeLayerId == 0L) return
-        val key = (activeLayerId shl 32) or (currentFrame.toLong() and 0xFFFFFFFFL)
-        val undoStack = undoMap[key]
-        if (undoStack != null && undoStack.isNotEmpty()) {
-            val currentSnapshot = drawingManager.copyBitmap(activeLayerId, currentFrame)
-            if (currentSnapshot != null) {
-                val redoStack = redoMap.getOrPut(key) { ArrayDeque() }
-                if (redoStack.size >= 30) {
-                    redoStack.removeFirst().recycle()
-                }
-                redoStack.addLast(currentSnapshot)
-            }
-
-            val previousBmp = undoStack.removeLast()
-            drawingManager.setBitmap(activeLayerId, currentFrame, previousBmp)
-            previousBmp.recycle()
-            engine.undo()
-
-            hasUnsavedChanges = true
-            drawNonce++
-            updateUndoRedoStates()
-            invalidateCellCache()
-        }
+        if (!canUndo) return
+        undoRedoManager.undo(this)
+        hasUnsavedChanges = true
+        drawNonce++
+        invalidateCellCache()
     }
 
     fun redo() {
-        if (activeLayerId == 0L) return
-        val key = (activeLayerId shl 32) or (currentFrame.toLong() and 0xFFFFFFFFL)
-        val redoStack = redoMap[key]
-        if (redoStack != null && redoStack.isNotEmpty()) {
-            val currentSnapshot = drawingManager.copyBitmap(activeLayerId, currentFrame)
-            if (currentSnapshot != null) {
-                val undoStack = undoMap.getOrPut(key) { ArrayDeque() }
-                if (undoStack.size >= 30) {
-                    undoStack.removeFirst().recycle()
-                }
-                undoStack.addLast(currentSnapshot)
-            }
-
-            val redoneBmp = redoStack.removeLast()
-            drawingManager.setBitmap(activeLayerId, currentFrame, redoneBmp)
-            redoneBmp.recycle()
-
-            hasUnsavedChanges = true
-            drawNonce++
-            updateUndoRedoStates()
-            invalidateCellCache()
-        }
+        if (!canRedo) return
+        undoRedoManager.redo(this)
+        hasUnsavedChanges = true
+        drawNonce++
+        invalidateCellCache()
     }
 
     fun clearCurrentFrame() {
         if (activeLayerId == 0L) return
 
-        val key = (activeLayerId shl 32) or (currentFrame.toLong() and 0xFFFFFFFFL)
-        val undoStack = undoMap.getOrPut(key) { ArrayDeque() }
-        val snapshot = drawingManager.copyBitmap(activeLayerId, currentFrame)
-        if (snapshot != null) {
-            if (undoStack.size >= 30) {
-                undoStack.removeFirst().recycle()
-            }
-            undoStack.addLast(snapshot)
-        }
-
+        undoRedoManager.recordClearFrame(activeLayerId, currentFrame)
         engine.clearCurrentFrame()
         drawingManager.clear(activeLayerId, currentFrame)
         hasUnsavedChanges = true
-        updateUndoRedoStates()
+        drawNonce++
         invalidateCellCache()
     }
 
@@ -1624,13 +1080,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         return engine.getStrokesForFrame(currentFrame.toUInt())
     }
 
-    fun getOnionStrokes(): List<OnionStroke> {
+    fun getOnionStrokes(frameIndex: Int): List<OnionStroke> {
         if (activeLayerId == 0L) return emptyList()
         return engine.getOnionStrokes(onionSkinPast.toUInt(), onionSkinFuture.toUInt())
-    }
-
-    fun setPointerState(down: Boolean, pos: Offset?) {
-        isPointerDown = down
-        currentScreenPosition = pos
     }
 }

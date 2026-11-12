@@ -72,6 +72,36 @@ class SelectionManager(
         clearSelection()
     }
 
+    fun pasteToSelectedFrames() {
+        val layerId = getActiveLayerId()
+        if (layerId == 0L || !hasClipboardData || copiedEntries.isEmpty()) return
+        val targetStartFrame = getCurrentFrame()
+
+        for (entry in copiedEntries) {
+            val destFrame = targetStartFrame + entry.relativeFrameIndex
+            if (entry.bitmap != null && !entry.bitmap.isRecycled) {
+                val copy = entry.bitmap.copy(Bitmap.Config.ARGB_8888, true)
+                drawingManager.setBitmap(layerId, destFrame, copy)
+            }
+        }
+        onSetUnsavedChanges(true)
+        onIncrementDrawNonce()
+        onInvalidateCellCache()
+    }
+
+    fun duplicateCurrentFrame() {
+        val layerId = getActiveLayerId()
+        val currentF = getCurrentFrame()
+        if (layerId == 0L) return
+        val currentBmp = drawingManager.findBitmap(layerId, currentF) ?: return
+        val copyBmp = currentBmp.copy(Bitmap.Config.ARGB_8888, true)
+        val nextFrame = currentF + 1
+        drawingManager.setBitmap(layerId, nextFrame, copyBmp)
+        onSetUnsavedChanges(true)
+        onIncrementDrawNonce()
+        onInvalidateCellCache()
+    }
+
     fun deleteSelectedFrames() {
         val layerId = getActiveLayerId()
         if (layerId == 0L || selectedFrames.isEmpty()) return

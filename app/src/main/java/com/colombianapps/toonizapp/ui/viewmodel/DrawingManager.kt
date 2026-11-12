@@ -3,15 +3,16 @@ package com.colombianapps.toonizapp.ui.viewmodel
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.BlurMaskFilter
 import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.PorterDuff
 import android.graphics.PorterDuffXfermode
-import android.graphics.BlurMaskFilter
 import uniffi.rust_core.ToolType
 import java.io.File
 import java.io.FileOutputStream
-import java.util.Random
 import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.sin
@@ -20,26 +21,39 @@ class DrawingManager {
     private val bitmaps = mutableMapOf<Long, Bitmap>()
     private var canvasWidth = 1920
     private var canvasHeight = 1080
-    private val random = Random()
+
+    private var overlayBitmap: Bitmap? = null
+    private var overlayCanvas: Canvas? = null
 
     private var lastX = 0f
     private var lastY = 0f
+    private var lastMidX = 0f
+    private var lastMidY = 0f
+    private var lastPressure = 0.5f
+    private var lastColor = 0
+    private var lastBaseWidth = 10f
+    private var lastToolType = ToolType.PENCIL
+    private var lastHardness = 0.8f
+    private var lastBrush: com.colombianapps.toonizapp.data.model.CustomBrush? = null
+    private var hasMoved = false
 
-    // Reusable Paint and Xfermode objects to eliminate GC pressure
-    private val pencilPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG).apply {
-        style = Paint.Style.FILL
-    }
-    
-    private val clearXfermode = PorterDuffXfermode(PorterDuff.Mode.CLEAR)
+    private data class StrokePoint(val x: Float, val y: Float, val pressure: Float)
+    private val strokePoints = mutableListOf<StrokePoint>()
+    private val segmentPath = Path()
+    private val random = java.util.Random()
 
-    private val hardEraserPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG).apply {
+    private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG).apply {
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
         strokeJoin = Paint.Join.ROUND
-        xfermode = clearXfermode
     }
 
-    private val softEraserPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG).apply {
+    private val particlePaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+
+    private val clearXfermode = PorterDuffXfermode(PorterDuff.Mode.CLEAR)
+    private val eraserPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG).apply {
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
         strokeJoin = Paint.Join.ROUND
@@ -47,7 +61,7 @@ class DrawingManager {
     }
 
     private var cachedBlurRadius = -1f
-    private var cachedBlurMaskFilter: BlurMaskFilter? = null
+    private var cachedBlurFilter: BlurMaskFilter? = null
 
     private fun makeKey(layerId: Long, frameIndex: Int): Long {
         return (layerId shl 32) or (frameIndex.toLong() and 0xFFFFFFFFL)
@@ -57,14 +71,29 @@ class DrawingManager {
         if (width > 0 && height > 0 && (width != canvasWidth || height != canvasHeight)) {
             canvasWidth = width
             canvasHeight = height
+            recreateOverlayBuffer(width, height)
         }
+    }
+
+    private fun recreateOverlayBuffer(w: Int, h: Int) {
+        overlayBitmap?.recycle()
+        val oBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        overlayBitmap = oBmp
+        overlayCanvas = Canvas(oBmp)
+    }
+
+    private fun ensureOverlayCanvas(): Canvas {
+        if (overlayBitmap == null || overlayBitmap?.isRecycled == true) {
+            recreateOverlayBuffer(canvasWidth, canvasHeight)
+        }
+        return overlayCanvas!!
     }
 
     fun getBitmap(layerId: Long, frameIndex: Int): Bitmap {
         val key = makeKey(layerId, frameIndex)
         return bitmaps.getOrPut(key) {
             Bitmap.createBitmap(canvasWidth, canvasHeight, Bitmap.Config.ARGB_8888).apply {
-                eraseColor(android.graphics.Color.TRANSPARENT)
+                eraseColor(Color.TRANSPARENT)
             }
         }
     }
@@ -75,15 +104,18 @@ class DrawingManager {
         return if (!bmp.isRecycled) bmp else null
     }
 
+    fun getOverlayBitmap(): Bitmap? {
+        val bmp = overlayBitmap ?: return null
+        return if (!bmp.isRecycled) bmp else null
+    }
+
     fun getMaxFrame(layerId: Long): Int {
         var maxF = 1
         for (key in bitmaps.keys) {
             val lId = key shr 32
             if (lId == layerId) {
                 val f = (key and 0xFFFFFFFFL).toInt()
-                if (f > maxF) {
-                    maxF = f
-                }
+                if (f > maxF) maxF = f
             }
         }
         return maxF
@@ -95,9 +127,51 @@ class DrawingManager {
         return !bmp.isRecycled
     }
 
-    fun startPath(x: Float, y: Float, pressure: Float) {
+    /**
+     * Calcula únicamente el afinamiento de entrada (taperStart) en tiempo real.
+     * No aplica taperEnd durante el arrastre para evitar que el trazo se estrangule al mínimo
+     * cuando el recorrido supera cierto número de puntos.
+     */
+    private fun getLiveTaperMultiplier(pointIndex: Int, brush: com.colombianapps.toonizapp.data.model.CustomBrush?): Float {
+        if (brush == null || !brush.taperStart) return 1.0f
+        val fadeInSteps = 6
+        return if (pointIndex < fadeInSteps) {
+            val r = pointIndex.toFloat() / fadeInSteps
+            0.25f + 0.75f * r
+        } else {
+            1.0f
+        }
+    }
+
+    fun startPath(
+        layerId: Long,
+        frameIndex: Int,
+        x: Float,
+        y: Float,
+        pressure: Float,
+        color: Int = 0,
+        baseWidth: Float = 10f,
+        toolType: ToolType = ToolType.PENCIL,
+        hardness: Float = 0.8f,
+        brush: com.colombianapps.toonizapp.data.model.CustomBrush? = null
+    ) {
         lastX = x
         lastY = y
+        lastMidX = x
+        lastMidY = y
+        lastPressure = pressure
+        lastColor = color
+        lastBaseWidth = baseWidth
+        lastToolType = toolType
+        lastHardness = hardness
+        lastBrush = brush
+        hasMoved = false
+
+        strokePoints.clear()
+        strokePoints.add(StrokePoint(x, y, pressure))
+
+        val oCanvas = ensureOverlayCanvas()
+        oCanvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
     }
 
     fun addPathPoint(
@@ -112,8 +186,15 @@ class DrawingManager {
         hardness: Float,
         brush: com.colombianapps.toonizapp.data.model.CustomBrush? = null
     ) {
-        val bmp = getBitmap(layerId, frameIndex)
-        val canvas = Canvas(bmp)
+        lastPressure = pressure
+        lastColor = color
+        lastBaseWidth = baseWidth
+        lastToolType = toolType
+        lastHardness = hardness
+        lastBrush = brush
+        hasMoved = true
+
+        strokePoints.add(StrokePoint(x, y, pressure))
 
         val activeBrush = brush ?: when (toolType) {
             ToolType.HARD_ERASER -> com.colombianapps.toonizapp.data.model.BuiltInBrushes.HARD_ERASER
@@ -121,76 +202,156 @@ class DrawingManager {
             else -> com.colombianapps.toonizapp.data.model.BuiltInBrushes.HB_PENCIL
         }
 
-        val effectiveWidth = (baseWidth * ((1f - activeBrush.pressureSizeInfluence) + pressure.coerceIn(0.1f, 1f) * activeBrush.pressureSizeInfluence)).coerceAtLeast(1f)
-        val alphaFactor = (1f - activeBrush.pressureOpacityInfluence) + pressure.coerceIn(0.1f, 1f) * activeBrush.pressureOpacityInfluence
+        val midX = (lastX + x) / 2f
+        val midY = (lastY + y) / 2f
+
+        val taper = getLiveTaperMultiplier(strokePoints.size - 1, activeBrush)
+        val normPressure = pressure.coerceIn(0.05f, 1.0f)
+        val sizeFactor = (1f - activeBrush.pressureSizeInfluence) + (normPressure * activeBrush.pressureSizeInfluence)
+        val effectiveWidth = (baseWidth * taper * sizeFactor).coerceAtLeast(0.5f)
+
+        val alphaFactor = (1f - activeBrush.pressureOpacityInfluence) + (normPressure * activeBrush.pressureOpacityInfluence)
         val baseAlpha = (255f * hardness.coerceIn(0.05f, 1f) * alphaFactor).toInt().coerceIn(10, 255)
 
+        // 1. BORRADORES
         if (activeBrush.isEraser) {
-            if (activeBrush.blurRadius > 0f) {
-                softEraserPaint.strokeWidth = effectiveWidth
-                val blurRadius = (effectiveWidth * (1.0f - hardness) * 1.2f + activeBrush.blurRadius).coerceAtLeast(2f)
-                if (blurRadius != cachedBlurRadius) {
-                    cachedBlurRadius = blurRadius
-                    cachedBlurMaskFilter = BlurMaskFilter(blurRadius, BlurMaskFilter.Blur.NORMAL)
-                }
-                softEraserPaint.maskFilter = cachedBlurMaskFilter
-                canvas.drawLine(lastX, lastY, x, y, softEraserPaint)
-            } else {
-                hardEraserPaint.strokeWidth = effectiveWidth
-                canvas.drawLine(lastX, lastY, x, y, hardEraserPaint)
-            }
-        } else {
-            pencilPaint.color = color
+            val targetBmp = getBitmap(layerId, frameIndex)
+            val layerCanvas = Canvas(targetBmp)
 
-            if (activeBrush.blurRadius > 0f) {
-                val blurRadius = activeBrush.blurRadius.coerceAtLeast(1f)
-                if (blurRadius != cachedBlurRadius) {
-                    cachedBlurRadius = blurRadius
-                    cachedBlurMaskFilter = BlurMaskFilter(blurRadius, BlurMaskFilter.Blur.NORMAL)
+            eraserPaint.strokeWidth = effectiveWidth
+            if (activeBrush.blurRadius > 0f || hardness < 0.95f) {
+                val blurR = (effectiveWidth * (1.0f - hardness) * 1.5f + activeBrush.blurRadius).coerceAtLeast(2f)
+                if (blurR != cachedBlurRadius) {
+                    cachedBlurRadius = blurR
+                    cachedBlurFilter = BlurMaskFilter(blurR, BlurMaskFilter.Blur.NORMAL)
                 }
-                pencilPaint.maskFilter = cachedBlurMaskFilter
+                eraserPaint.maskFilter = cachedBlurFilter
             } else {
-                pencilPaint.maskFilter = null
+                eraserPaint.maskFilter = null
             }
 
-            val spacing = (effectiveWidth * activeBrush.spacingRatio.coerceIn(0.05f, 1.0f)).coerceAtLeast(1f)
-            val dx = x - lastX
-            val dy = y - lastY
-            val dist = hypot(dx, dy)
-            val steps = (dist / spacing).toInt().coerceIn(1, 200)
-            val twoPi = 6.283185307179586f
+            segmentPath.reset()
+            segmentPath.moveTo(lastMidX, lastMidY)
+            segmentPath.quadTo(lastX, lastY, midX, midY)
+            layerCanvas.drawPath(segmentPath, eraserPaint)
+        }
+        // 2. PINCELES CON PARTÍCULAS / DISPERSIÓN SOBRE CURVA DE BÉZIER SUAVIZADA
+        else if (activeBrush.scatterJitter > 0.05f || activeBrush.particleCount > 1) {
+            val oCanvas = ensureOverlayCanvas()
+            val count = activeBrush.particleCount.coerceAtLeast(2)
 
-            for (i in 0..steps) {
-                val t = if (steps > 0) i / steps.toFloat() else 0f
-                val cx = lastX + dx * t
-                val cy = lastY + dy * t
+            // Longitud aproximada de la curva cuadrática (lastMid -> last -> mid)
+            val chord1 = hypot(lastX - lastMidX, lastY - lastMidY)
+            val chord2 = hypot(midX - lastX, midY - lastY)
+            val curveLen = (chord1 + chord2).coerceAtLeast(1f)
 
-                if (activeBrush.scatterJitter > 0f && activeBrush.particleCount > 1) {
-                    val count = activeBrush.particleCount.coerceIn(1, 30)
-                    val scatterRadius = effectiveWidth * 0.5f * activeBrush.scatterJitter
-                    for (p in 0 until count) {
-                        val angle = random.nextFloat() * twoPi
-                        val r = random.nextFloat() * scatterRadius
-                        val jx = cx + r * cos(angle)
-                        val jy = cy + r * sin(angle)
+            val stepSize = (effectiveWidth * activeBrush.spacingRatio.coerceIn(0.05f, 0.5f)).coerceAtLeast(0.8f)
+            val steps = (curveLen / stepSize).toInt().coerceIn(2, 60)
 
-                        val opJitter = if (activeBrush.opacityJitter > 0f) {
-                            (1.0f - activeBrush.opacityJitter) + (random.nextFloat() * activeBrush.opacityJitter)
-                        } else 1.0f
+            // Radio de dispersión con mínimo perceptible para evitar que grosores pequeños colapsen en línea recta
+            val scatterRadius = if (activeBrush.scatterJitter > 0f) {
+                (activeBrush.scatterJitter * effectiveWidth * 0.85f).coerceAtLeast(activeBrush.scatterJitter * 2.5f)
+            } else 0f
 
-                        pencilPaint.alpha = (baseAlpha * opJitter).toInt().coerceIn(5, 255)
-                        val dotRadius = (effectiveWidth * activeBrush.particleRadiusRatio * (0.6f + random.nextFloat() * 0.4f)).coerceAtLeast(0.8f)
-                        canvas.drawCircle(jx, jy, dotRadius, pencilPaint)
-                    }
-                } else {
-                    pencilPaint.alpha = baseAlpha
-                    canvas.drawCircle(cx, cy, effectiveWidth / 2f, pencilPaint)
+            for (step in 0..steps) {
+                val t = step.toFloat() / steps
+                val invT = 1f - t
+
+                // Evaluación cuadrática de Bézier: B(t) = (1-t)^2 * P0 + 2(1-t)t * P1 + t^2 * P2
+                val bx = invT * invT * lastMidX + 2f * invT * t * lastX + t * t * midX
+                val by = invT * invT * lastMidY + 2f * invT * t * lastY + t * t * midY
+
+                for (p in 0 until count) {
+                    val opacityFactor = if (activeBrush.opacityJitter > 0f) {
+                        1f - (random.nextFloat() * activeBrush.opacityJitter)
+                    } else 1f
+
+                    particlePaint.color = color
+                    particlePaint.alpha = (baseAlpha * 0.65f * opacityFactor).toInt().coerceIn(5, 255)
+
+                    val angle = random.nextFloat() * 2f * Math.PI.toFloat()
+                    val offsetDist = random.nextFloat() * scatterRadius
+                    val px = bx + cos(angle).toFloat() * offsetDist
+                    val py = by + sin(angle).toFloat() * offsetDist
+
+                    val pRadius = (effectiveWidth * activeBrush.particleRadiusRatio.coerceIn(0.08f, 0.5f) * (0.6f + random.nextFloat() * 0.8f)).coerceAtLeast(0.55f)
+                    oCanvas.drawCircle(px, py, pRadius, particlePaint)
+                }
+            }
+        }
+        // 3. LÁPIZ, TINTA Y MARCADOR CONTINUO
+        else {
+            val oCanvas = ensureOverlayCanvas()
+
+            strokePaint.color = color
+            strokePaint.alpha = baseAlpha
+            strokePaint.strokeWidth = effectiveWidth
+
+            if (activeBrush.blurRadius > 0f) {
+                if (activeBrush.blurRadius != cachedBlurRadius) {
+                    cachedBlurRadius = activeBrush.blurRadius
+                    cachedBlurFilter = BlurMaskFilter(activeBrush.blurRadius, BlurMaskFilter.Blur.NORMAL)
+                }
+                strokePaint.maskFilter = cachedBlurFilter
+            } else {
+                strokePaint.maskFilter = null
+            }
+
+            segmentPath.reset()
+            segmentPath.moveTo(lastMidX, lastMidY)
+            segmentPath.quadTo(lastX, lastY, midX, midY)
+            oCanvas.drawPath(segmentPath, strokePaint)
+        }
+
+        lastMidX = midX
+        lastMidY = midY
+        lastX = x
+        lastY = y
+    }
+
+    fun endPath(layerId: Long, frameIndex: Int) {
+        val activeBrush = lastBrush ?: when (lastToolType) {
+            ToolType.HARD_ERASER -> com.colombianapps.toonizapp.data.model.BuiltInBrushes.HARD_ERASER
+            ToolType.SOFT_ERASER -> com.colombianapps.toonizapp.data.model.BuiltInBrushes.SOFT_ERASER
+            else -> com.colombianapps.toonizapp.data.model.BuiltInBrushes.HB_PENCIL
+        }
+
+        val targetBmp = getBitmap(layerId, frameIndex)
+        val layerCanvas = Canvas(targetBmp)
+
+        if (!activeBrush.isEraser) {
+            if (!hasMoved) {
+                val normPressure = lastPressure.coerceIn(0.05f, 1.0f)
+                val sizeFactor = (1f - activeBrush.pressureSizeInfluence) + (normPressure * activeBrush.pressureSizeInfluence)
+                val effectiveWidth = (lastBaseWidth * sizeFactor).coerceAtLeast(0.5f)
+                val alphaFactor = (1f - activeBrush.pressureOpacityInfluence) + (normPressure * activeBrush.pressureOpacityInfluence)
+                val baseAlpha = (255f * lastHardness.coerceIn(0.05f, 1f) * alphaFactor).toInt().coerceIn(10, 255)
+
+                strokePaint.color = lastColor
+                strokePaint.alpha = baseAlpha
+                strokePaint.strokeWidth = effectiveWidth
+                strokePaint.style = Paint.Style.FILL
+                layerCanvas.drawCircle(lastX, lastY, (effectiveWidth / 2f).coerceAtLeast(1f), strokePaint)
+                strokePaint.style = Paint.Style.STROKE
+            } else {
+                // Conectar el último segmento hasta la coordenada exacta donde se levantó el lápiz
+                if (activeBrush.scatterJitter <= 0.05f && activeBrush.particleCount <= 1) {
+                    val oCanvas = ensureOverlayCanvas()
+                    segmentPath.reset()
+                    segmentPath.moveTo(lastMidX, lastMidY)
+                    segmentPath.lineTo(lastX, lastY)
+                    oCanvas.drawPath(segmentPath, strokePaint)
+                }
+
+                val oBmp = overlayBitmap
+                if (oBmp != null && !oBmp.isRecycled) {
+                    val commitPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+                    layerCanvas.drawBitmap(oBmp, 0f, 0f, commitPaint)
                 }
             }
         }
 
-        lastX = x
-        lastY = y
+        overlayCanvas?.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
     }
 
     fun clear(layerId: Long, frameIndex: Int) {
@@ -202,7 +363,7 @@ class DrawingManager {
     fun setBitmap(layerId: Long, frameIndex: Int, sourceBmp: Bitmap?) {
         val targetBmp = getBitmap(layerId, frameIndex)
         val canvas = Canvas(targetBmp)
-        canvas.drawColor(android.graphics.Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+        canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
         if (sourceBmp != null) {
             canvas.drawBitmap(sourceBmp, 0f, 0f, null)
         }
@@ -231,9 +392,7 @@ class DrawingManager {
                 val newKey = makeKey(layerId, newFIndex)
 
                 val bmp = bitmaps.remove(oldKey)
-                if (bmp != null) {
-                    bitmaps[newKey] = bmp
-                }
+                if (bmp != null) bitmaps[newKey] = bmp
             }
         } else {
             val shrinkAmount = -delta
@@ -250,9 +409,7 @@ class DrawingManager {
                 val newKey = makeKey(layerId, newFIndex)
 
                 val bmp = bitmaps.remove(oldKey)
-                if (bmp != null) {
-                    bitmaps[newKey] = bmp
-                }
+                if (bmp != null) bitmaps[newKey] = bmp
             }
         }
     }
@@ -260,13 +417,13 @@ class DrawingManager {
     fun clearAll() {
         bitmaps.values.forEach { it.recycle() }
         bitmaps.clear()
+        overlayBitmap?.recycle()
+        overlayBitmap = null
     }
 
     fun saveBitmaps(context: Context, projectId: String) {
         val projectDir = File(context.filesDir, "project_drawings_$projectId")
-        if (!projectDir.exists()) {
-            projectDir.mkdirs()
-        }
+        if (!projectDir.exists()) projectDir.mkdirs()
 
         val snapshotList = synchronized(bitmaps) {
             bitmaps.entries.mapNotNull { (key, bmp) ->

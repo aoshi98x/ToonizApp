@@ -57,7 +57,7 @@ class PencilToolStrategy : DrawingToolStrategy {
         brush: CustomBrush?
     ) {
         engine.startStroke(x, y, pressure, toolType, colorArgb.toUInt(), strokeWidth)
-        drawingManager.startPath(x, y, pressure)
+        drawingManager.startPath(layerId, frameIndex, x, y, pressure, colorArgb, strokeWidth, toolType, hardness, brush)
     }
 
     override fun addPoint(
@@ -84,6 +84,7 @@ class PencilToolStrategy : DrawingToolStrategy {
         frameIndex: Int
     ) {
         engine.endStroke()
+        drawingManager.endPath(layerId, frameIndex)
     }
 }
 
@@ -103,7 +104,7 @@ class EraserToolStrategy(override val toolType: ToolType) : DrawingToolStrategy 
     ) {
         val isSoft = (toolType == ToolType.SOFT_ERASER || (brush != null && brush.blurRadius > 0f))
         engine.eraseAt(x, y, strokeWidth * 2.5f, hardness, isSoft)
-        drawingManager.startPath(x, y, pressure)
+        drawingManager.startPath(layerId, frameIndex, x, y, pressure, 0, strokeWidth * 2.5f, toolType, hardness, brush)
     }
 
     override fun addPoint(
@@ -130,7 +131,7 @@ class EraserToolStrategy(override val toolType: ToolType) : DrawingToolStrategy 
         layerId: Long,
         frameIndex: Int
     ) {
-        // Eraser doesn't require engine.endStroke()
+        drawingManager.endPath(layerId, frameIndex)
     }
 }
 

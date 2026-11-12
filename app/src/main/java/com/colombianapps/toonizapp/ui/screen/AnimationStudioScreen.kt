@@ -211,7 +211,14 @@ fun AnimationStudioScreen(
             BrushStudioDialog(
                 initialBrush = viewModel.editingBrush!!,
                 onDismiss = { viewModel.closeBrushStudio() },
-                onSave = { viewModel.saveCustomBrush(it) },
+                onSave = { updatedBrush ->
+                    viewModel.saveCustomBrush(updatedBrush)
+                    Toast.makeText(context, "Pincel '${updatedBrush.name}' actualizado", Toast.LENGTH_SHORT).show()
+                },
+                onSaveAsNew = { newBrush ->
+                    viewModel.saveCustomBrush(newBrush)
+                    Toast.makeText(context, "Nuevo pincel '${newBrush.name}' creado", Toast.LENGTH_SHORT).show()
+                },
                 onExport = { brush ->
                     exportBrushTarget = brush
                     val cleanName = brush.name.replace("[^a-zA-Z0-9_-]".toRegex(), "_")

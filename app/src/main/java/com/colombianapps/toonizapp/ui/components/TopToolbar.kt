@@ -114,7 +114,13 @@ fun TopToolbar(
                         color = ActiveCyan,
                         modifier = Modifier
                             .height(30.dp)
-                            .clickable { viewModel.openBrushStudio(viewModel.activeBrush) }
+                            .clickable {
+                                val syncedBrush = viewModel.activeBrush.copy(
+                                    defaultWidth = viewModel.strokeWidth,
+                                    hardness = viewModel.strokeHardness
+                                )
+                                viewModel.openBrushStudio(syncedBrush)
+                            }
                     ) {
                         Row(
                             modifier = Modifier.padding(horizontal = 8.dp),
@@ -286,14 +292,32 @@ fun TopToolbar(
 
             Spacer(modifier = Modifier.weight(1f))
 
-            // Undo, Redo & Clear Buttons
+            // Canvas View Flip Button (Espejo Horizontal Temporal de Vista)
+            IconButton(
+                onClick = { viewModel.toggleCanvasFlipHorizontal() },
+                modifier = Modifier
+                    .size(32.dp)
+                    .clip(RoundedCornerShape(3.dp))
+                    .background(if (viewModel.isCanvasFlippedHorizontally) ActiveCyan else Color.Transparent)
+            ) {
+                Icon(
+                    Icons.Default.Flip,
+                    contentDescription = "Espejo Horizontal de Lienzo",
+                    tint = if (viewModel.isCanvasFlippedHorizontally) BgDark else Color.White,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+
+            HorizontalDivider(modifier = Modifier.height(20.dp).width(1.dp), color = BorderCyan)
+
+            // Global Undo, Redo & Clear Frame Buttons
             IconButton(
                 onClick = { viewModel.undo() },
                 enabled = viewModel.canUndo,
                 modifier = Modifier.size(32.dp),
                 colors = IconButtonDefaults.iconButtonColors(contentColor = Color.White, disabledContentColor = TextMuted.copy(alpha = 0.4f))
             ) {
-                Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = "Deshacer", modifier = Modifier.size(18.dp))
+                Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = "Deshacer Global", modifier = Modifier.size(18.dp))
             }
             IconButton(
                 onClick = { viewModel.redo() },
@@ -301,14 +325,14 @@ fun TopToolbar(
                 modifier = Modifier.size(32.dp),
                 colors = IconButtonDefaults.iconButtonColors(contentColor = Color.White, disabledContentColor = TextMuted.copy(alpha = 0.4f))
             ) {
-                Icon(Icons.AutoMirrored.Filled.Redo, contentDescription = "Rehacer", modifier = Modifier.size(18.dp))
+                Icon(Icons.AutoMirrored.Filled.Redo, contentDescription = "Rehacer Global", modifier = Modifier.size(18.dp))
             }
             IconButton(
                 onClick = { viewModel.clearCurrentFrame() },
                 modifier = Modifier.size(32.dp),
                 colors = IconButtonDefaults.iconButtonColors(contentColor = Color.White)
             ) {
-                Icon(Icons.Default.DeleteSweep, contentDescription = "Limpiar frame", modifier = Modifier.size(18.dp))
+                Icon(Icons.Default.DeleteSweep, contentDescription = "Limpiar información gráfica de la celda", modifier = Modifier.size(18.dp))
             }
         }
     }

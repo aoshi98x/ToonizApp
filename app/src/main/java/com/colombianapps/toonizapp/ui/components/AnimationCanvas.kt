@@ -181,7 +181,8 @@ fun AnimationCanvas(viewModel: StudioViewModel) {
                                 val unRotX = unPanX * cosRad - unPanY * sinRad
                                 val unRotY = unPanX * sinRad + unPanY * cosRad
 
-                                val localX = (unRotX / currentScale) + center.x
+                                val flipScaleX = if (viewModel.isCanvasFlippedHorizontally) -1f else 1f
+                                val localX = ((unRotX / currentScale) * flipScaleX) + center.x
                                 val localY = (unRotY / currentScale) + center.y
 
                                 val sheetX = localX - sheetLeft
@@ -308,8 +309,9 @@ fun AnimationCanvas(viewModel: StudioViewModel) {
 
             withTransform({
                 translate(viewModel.offsetX, viewModel.offsetY)
-                scale(viewModel.scale, viewModel.scale, Offset(size.width / 2f, size.height / 2f))
-                rotate(viewModel.rotation, Offset(size.width / 2f, size.height / 2f))
+                val flipScaleX = if (viewModel.isCanvasFlippedHorizontally) -1f else 1f
+                scale(viewModel.scale * flipScaleX, viewModel.scale, pivot = Offset(size.width / 2f, size.height / 2f))
+                rotate(viewModel.rotation, pivot = Offset(size.width / 2f, size.height / 2f))
             }) {
                 // Pure white drawing canvas sheet
                 drawRect(
@@ -331,6 +333,13 @@ fun AnimationCanvas(viewModel: StudioViewModel) {
                             )
                         }
                     }
+                }
+                val activeOverlayBmp = viewModel.drawingManager.getOverlayBitmap()
+                if (activeOverlayBmp != null && !activeOverlayBmp.isRecycled) {
+                    drawImage(
+                        activeOverlayBmp.asImageBitmap(),
+                        dstOffset = destOffset
+                    )
                 }
 
                 // Render Selection Extracted Bitmap & Transformation Handles

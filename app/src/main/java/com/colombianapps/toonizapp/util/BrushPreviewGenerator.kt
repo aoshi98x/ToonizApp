@@ -44,9 +44,10 @@ object BrushPreviewGenerator {
             val y = uuu * p0y + 3 * uu * t * p1y + 3 * u * tt * p2y + ttt * p3y
 
             val pressure = (0.35f + 0.65f * kotlin.math.sin(t * Math.PI).toFloat()).coerceIn(0.2f, 1.0f)
+            val baseW = brush.defaultWidth.coerceIn(4f, 22f)
 
             if (i == 0) {
-                drawingManager.startPath(x, y, pressure)
+                drawingManager.startPath(1L, 1, x, y, pressure, strokeColor, baseW, toolType, brush.hardness, brush)
             } else {
                 drawingManager.addPathPoint(
                     layerId = 1L,
@@ -55,13 +56,15 @@ object BrushPreviewGenerator {
                     y = y,
                     pressure = pressure,
                     color = strokeColor,
-                    baseWidth = brush.defaultWidth.coerceIn(4f, 22f),
+                    baseWidth = baseW,
                     toolType = toolType,
                     hardness = brush.hardness,
                     brush = brush
                 )
             }
         }
+
+        drawingManager.endPath(1L, 1)
 
         val renderedBmp = drawingManager.findBitmap(1L, 1)
         if (renderedBmp != null && !renderedBmp.isRecycled) {
